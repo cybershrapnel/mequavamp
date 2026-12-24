@@ -15,6 +15,7 @@ inline uint32_t rd32(const uint8_t* d) {
 inline uint32_t be32x(const uint8_t* d) {
     return ((uint32_t)d[0] << 24) | ((uint32_t)d[1] << 16) | ((uint32_t)d[2] << 8) | d[3];
 }
+inline float readF32(const uint8_t* s) { float v; std::memcpy(&v, s, 4); return v; }
 inline float pcmSample(const uint8_t* s, int bits) {
     switch (bits) {
     case 8:  return ((int)s[0] - 128) / 128.0f;
@@ -432,7 +433,7 @@ bool WavDecoder::open(const std::wstring& path, double startSec) {
     }
 
     if (!haveFmt || !haveData) { close(); return false; }
-    if (ch < 1 || ch > 2) { close(); return false; }
+    if (ch < 1 || ch > 8) { close(); return false; } // >2 downmixed to stereo
     if (rateHz < 4000 || rateHz > 384000) { close(); return false; }
     if (fmtTag == 3) { if (bits != 32) { close(); return false; } }
     else if (fmtTag == 1) {
@@ -465,17 +466,23 @@ int WavDecoder::decode(float* outStereo, int maxFrames) {
     n = (int)(got / blockBytes);
     if (n == 0) return 0;
 
-    int step = bits / 8;
+    const int step = bits / 8;
     for (int i = 0; i < n; i++) {
         const uint8_t* s = raw.data() + (size_t)i * blockBytes;
         float l, r;
-        if (fmtTag == 3) {
-            std::memcpy(&l, s, 4);
+        if (ch == 1) {
+            l = (fmtTag == 3) ? readF32(s) : pcmSample(s, bits);
             r = l;
-            if (ch == 2) std::memcpy(&r, s + 4, 4);
+        } else if (ch == 2) {
+            l = (fmtTag == 3) ? readF32(s) : pcmSample(s, bits);
+            r = (fmtTag == 3) ? readF32(s + 4) : pcmSample(s + step, bits);
         } else {
-            l = pcmSample(s, bits);
-            r = (ch == 2) ? pcmSample(s + step, bits) : l;
+            // multichannel: average all channels to a mono-compatible stereo
+            // pair (better than refusing the file outright)
+            float sum = 0;
+            for (int c = 0; c < ch; c++)
+                sum += (fmtTag == 3) ? readF32(s + c * 4) : pcmSample(s + c * step, bits);
+            l = r = sum / (float)ch;
         }
         outStereo[(size_t)i * 2] = l;
         outStereo[(size_t)i * 2 + 1] = r;

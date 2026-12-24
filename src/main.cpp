@@ -77,6 +77,7 @@ static int g_marq = 0;
 static int g_seekHoverX = -1; // seek-bar hover preview (-1 = none)
 static ArtImage g_art;        // current track's embedded cover art
 static UINT g_msgTaskbarCreated = 0;
+static int g_consecFails = 0;  // auto-skip guard for unplayable tracks
 // playlist drag-reorder state
 static int g_dragRow = -1;
 static bool g_dragging = false;
@@ -210,14 +211,28 @@ static void syncGaplessUi(int newIndex) {
 static void playIndex(int i) {
     if (i < 0 || i >= (int)g.pl.size()) return;
     if (!g.engine.ready()) { setErrMsg(L"no audio device"); return; }
+    // Keep orderPos in sync so a failure-skip advances from the right place
+    // (playIndex is also called directly: double-click, toggle-play, DnD).
+    for (int k = 0; k < (int)g.order.size(); k++)
+        if (g.order[k] == i) { g.orderPos = k; break; }
     if (!g.engine.loadAndPlay(g.pl[i].path, 0.0)) {
+        // Winamp-style: skip unplayable files, but never loop forever
+        if (g.pl.size() > 1 && g_consecFails < (int)g.pl.size()) {
+            g_consecFails++;
+            setErrMsg(L"skipping unplayable: " + g.pl[i].display);
+            advance(1, false);
+            return;
+        }
+        g_consecFails = 0;
         setErrMsg(L"cannot play: " + g.pl[i].display);
         return;
     }
+    g_consecFails = 0;
     syncGaplessUi(i);
 }
 
 static void stopAll() {
+    g_consecFails = 0;
     g.engine.stopPlayback();
     g.engine.cancelPrep();
     g_art.clear();
@@ -368,6 +383,7 @@ static void plLoadFrom(const std::wstring& path) {
     if (!readTextFileW(path, data)) return; // no playlist yet: fine
     g.engine.stopPlayback();
     g.engine.cancelPrep();
+    g_consecFails = 0;
     g.cur = -1;
     g.sel = -1;
     g.listTop = 0;
