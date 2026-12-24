@@ -226,9 +226,11 @@ static void advance(int dir, bool fromEnd) {
         if (g.orderPos >= (int)g.order.size()) {
             if (g.repeat == 1) g.orderPos = 0;
             else {
-                stopAll();
+                // Clear the current track BEFORE stopAll() so the taskbar
+                // caption resets to "MEQUAVAMP" instead of the stale track.
                 g.cur = -1;
                 g.orderPos = -1;
+                stopAll();
                 return;
             }
         }
