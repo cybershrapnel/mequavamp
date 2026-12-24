@@ -1310,6 +1310,12 @@ static LRESULT CALLBACK PlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
 
+    case WM_MOUSEWHEEL:
+        // Winamp-style: the wheel over the main window nudges the volume
+        if (GET_WHEEL_DELTA_WPARAM(wp) != 0)
+            setVol(g.volume + (GET_WHEEL_DELTA_WPARAM(wp) > 0 ? 5 : -5));
+        return 0;
+
     case WM_LBUTTONDOWN: {
         POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         Layout L = computeLayout();
