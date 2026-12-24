@@ -1485,7 +1485,12 @@ static LRESULT CALLBACK PlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         DragFinish(hDrop);
         expandDroppedPaths(files);
+        int skipped = 0;
+        for (const auto& f : files)
+            if (!isAudioExt(extOf(f))) skipped++;
         int first = plAddFiles(files);
+        if (skipped > 0)
+            setErrMsg(std::to_wstring(skipped) + L" file(s) skipped (MP3/WAV only)");
         if (first >= 0 && !g.engine.hasTrack()) playIndex(first);
         return 0;
     }
@@ -1940,7 +1945,12 @@ static LRESULT CALLBACK ListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         DragFinish(hDrop);
         expandDroppedPaths(files);
+        int skipped = 0;
+        for (const auto& f : files)
+            if (!isAudioExt(extOf(f))) skipped++;
         plAddFiles(files);
+        if (skipped > 0)
+            setErrMsg(std::to_wstring(skipped) + L" file(s) skipped (MP3/WAV only)");
         return 0;
     }
 
