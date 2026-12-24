@@ -26,7 +26,7 @@
 
 constexpr int PW = 275, PH = 110;
 constexpr int VIZ_CW = 275, VIZ_CH = 64;
-constexpr int ROW_H = 16, LIST_BTN_H = 22;
+constexpr int ROW_H = 16, LIST_BTN_H = 22, LIST_HDR_H = 16;
 constexpr int EQW = 216, EQH = 180;
 constexpr int ARTW = 170, ATH = 188;
 constexpr int EQ_SLIDERS = 10;
@@ -197,7 +197,7 @@ static void syncGaplessUi(int newIndex) {
     setCaptionForTrack();
     if (g.listVisible && g.hList) {
         RECT cr; GetClientRect(g.hList, &cr);
-        int listH = cr.bottom - LIST_BTN_H;
+        int listH = cr.bottom - LIST_BTN_H - LIST_HDR_H;
         int vis = listH / ROW_H;
         if (vis < 1) vis = 1;
         if (newIndex < g.listTop) g.listTop = newIndex;
@@ -1535,7 +1535,7 @@ static void ensureListVisible() {
     if (!g.hList) return;
     RECT cr;
     GetClientRect(g.hList, &cr);
-    int listH = cr.bottom - LIST_BTN_H;
+    int listH = cr.bottom - LIST_BTN_H - LIST_HDR_H;
     int vis = listH / ROW_H;
     if (vis < 1) vis = 1;
     int count = (int)g.pl.size();
@@ -1570,7 +1570,7 @@ static void paintList(HWND hwnd, HDC target) {
     HDC dc = mem;
     SetBkMode(dc, TRANSPARENT);
 
-    int listH = chh - LIST_BTN_H;
+    int listH = chh - LIST_BTN_H - LIST_HDR_H;
     if (listH < ROW_H) listH = ROW_H;
     fillR(dc, { 0, 0, cw, chh }, theme::BG);
 
@@ -1581,10 +1581,28 @@ static void paintList(HWND hwnd, HDC target) {
     if (g.listTop > maxTop) g.listTop = maxTop;
     if (g.listTop < 0) g.listTop = 0;
 
+    // title / drag header strip
+    {
+        RECT hdr = { 0, 0, cw, LIST_HDR_H };
+        fillGrad(dc, hdr, theme::mix(theme::PANEL2, RGB(255, 255, 255), 0.06), theme::PANEL);
+        RECT hline = { 0, LIST_HDR_H - 1, cw, LIST_HDR_H };
+        fillR(dc, hline, theme::RED_DIM);
+        SelectObject(dc, g.fSmall);
+        SetTextColor(dc, theme::RED_HI);
+        RECT ht = { 6, 0, cw - 78, LIST_HDR_H };
+        DrawTextW(dc, L"MEQUAVAMP PLAYLIST", -1, &ht,
+                  DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+        SetTextColor(dc, theme::TEXT_DIM);
+        RECT hcnt = { cw - 82, 0, cw - 6, LIST_HDR_H };
+        std::wstring cnt = std::to_wstring(count) + (count == 1 ? L" track" : L" tracks");
+        DrawTextW(dc, cnt.c_str(), -1, &hcnt,
+                  DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
+    }
+
     SelectObject(dc, g.fUi);
     if (count == 0) {
         SetTextColor(dc, theme::TEXT_DIM);
-        RECT hint = { 10, listH / 2 - 8, cw - 10, listH / 2 + 8 };
+        RECT hint = { 10, LIST_HDR_H + listH / 2 - 8, cw - 10, LIST_HDR_H + listH / 2 + 8 };
         DrawTextW(dc, L"Playlist is empty — ADD files or drop them here",
                   -1, &hint, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
@@ -1592,7 +1610,7 @@ static void paintList(HWND hwnd, HDC target) {
         int idx = g.listTop + r;
         if (idx >= count) break;
         ensureDur(idx);
-        RECT rr = { 0, r * ROW_H, cw, r * ROW_H + ROW_H };
+        RECT rr = { 0, LIST_HDR_H + r * ROW_H, cw, LIST_HDR_H + r * ROW_H + ROW_H };
         bool selRow = idx == g.sel, curRow = idx == g.cur;
         bool hoverRow = (idx == g_hoverListRow) && !selRow && !curRow;
         COLORREF bg = selRow ? theme::SEL_BG
@@ -1638,19 +1656,19 @@ static void paintList(HWND hwnd, HDC target) {
     if (g_dragging && g_dragInsert >= 0) {
         int r = g_dragInsert - g.listTop;
         if (r >= 0 && r < vis) {
-            int y = r * ROW_H;
+            int y = LIST_HDR_H + r * ROW_H;
             RECT line = { 30, y, cw - 44, y + 2 };
             fillR(dc, line, theme::RED_HI);
         }
     }
 
     // button bar
-    RECT bar = { 0, listH, cw, chh };
+    RECT bar = { 0, listH + LIST_HDR_H, cw, chh };
     fillGrad(dc, bar, theme::mix(theme::PANEL2, RGB(255, 255, 255), 0.05), theme::PANEL2);
-    RECT sep = { 0, listH, cw, listH + 1 };
+    RECT sep = { 0, listH + LIST_HDR_H, cw, listH + LIST_HDR_H + 1 };
     fillR(dc, sep, theme::RED_DIM);
     RECT btns[6];
-    listButtonRects(btns, cw, listH);
+    listButtonRects(btns, cw, listH + LIST_HDR_H);
     const wchar_t* labels[6] = { L"ADD", L"DIR", L"DEL", L"CLR", L"SAVE", L"LOAD" };
     SelectObject(dc, g.fSmall);
     for (int i = 0; i < 6; i++) {
@@ -1679,6 +1697,15 @@ static void paintList(HWND hwnd, HDC target) {
 
 static LRESULT CALLBACK ListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+    case WM_NCHITTEST: {
+        POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        ScreenToClient(hwnd, &pt);
+        if (pt.y < LIST_HDR_H) return HTCAPTION;  // drag by the header strip
+        return HTCLIENT;
+    }
+    case WM_NCLBUTTONDBLCLK:
+        if (wp == HTCAPTION) { ShowWindow(hwnd, SW_MINIMIZE); return 0; }
+        return DefWindowProcW(hwnd, msg, wp, lp);
     case WM_CREATE:
         DragAcceptFiles(hwnd, TRUE);
         return 0;
@@ -1713,7 +1740,7 @@ static LRESULT CALLBACK ListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         GetScrollInfo(hwnd, SB_VERT, &si);
         RECT cr;
         GetClientRect(hwnd, &cr);
-        int listH = cr.bottom - LIST_BTN_H;
+        int listH = cr.bottom - LIST_BTN_H - LIST_HDR_H;
         int vis = listH / ROW_H;
         if (vis < 1) vis = 1;
         int count = (int)g.pl.size();
@@ -1743,7 +1770,7 @@ static LRESULT CALLBACK ListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         int delta = GET_WHEEL_DELTA_WPARAM(wp);
         RECT cr;
         GetClientRect(hwnd, &cr);
-        int listH = cr.bottom - LIST_BTN_H;
+        int listH = cr.bottom - LIST_BTN_H - LIST_HDR_H;
         int vis = listH / ROW_H;
         if (vis < 1) vis = 1;
         int count = (int)g.pl.size();
@@ -1759,7 +1786,7 @@ static LRESULT CALLBACK ListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         RECT cr;
         GetClientRect(hwnd, &cr);
-        int listH = cr.bottom - LIST_BTN_H;
+        int listH = cr.bottom - LIST_BTN_H - LIST_HDR_H;
         // drag-reorder tracking
         if (g_dragRow >= 0) {
             if (!g_dragging && abs(pt.y - g_dragStartY) > 4) {
@@ -1767,13 +1794,15 @@ static LRESULT CALLBACK ListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 SetCapture(hwnd);
             }
             if (g_dragging) {
-                int listH2 = cr.bottom - LIST_BTN_H;
+                int listH2 = cr.bottom - LIST_BTN_H - LIST_HDR_H;
                 int vis = listH2 / ROW_H;
                 if (vis < 1) vis = 1;
                 int count = (int)g.pl.size();
-                int rel = pt.y / ROW_H;
+                int ry = pt.y - LIST_HDR_H;
+                if (ry < 0) ry = 0;
+                int rel = ry / ROW_H;
                 int ins = g.listTop + rel;
-                if (pt.y * 2 >= (rel * 2 + 1) * ROW_H) ins++; // lower half of row
+                if (ry * 2 >= (rel * 2 + 1) * ROW_H) ins++; // lower half of row
                 if (ins < 0) ins = 0;
                 if (ins > count) ins = count;
                 if (ins != g_dragInsert) { g_dragInsert = ins; InvalidateRect(hwnd, nullptr, FALSE); }
@@ -1782,8 +1811,8 @@ static LRESULT CALLBACK ListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         // hover highlight
         int hover = -1;
-        if (pt.y < listH) {
-            int idx = g.listTop + pt.y / ROW_H;
+        if (pt.y >= LIST_HDR_H && pt.y < LIST_HDR_H + listH) {
+            int idx = g.listTop + (pt.y - LIST_HDR_H) / ROW_H;
             if (idx >= 0 && idx < (int)g.pl.size()) hover = idx;
         }
         if (hover != g_hoverListRow) {
@@ -1797,15 +1826,16 @@ static LRESULT CALLBACK ListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         RECT cr;
         GetClientRect(hwnd, &cr);
-        int listH = cr.bottom - LIST_BTN_H;
-        if (pt.y >= listH) {
+        int listH = cr.bottom - LIST_BTN_H - LIST_HDR_H;
+        if (pt.y >= listH + LIST_HDR_H) {
             RECT btns[6];
-            listButtonRects(btns, cr.right, listH);
+            listButtonRects(btns, cr.right, listH + LIST_HDR_H);
             for (int i = 0; i < 6; i++)
                 if (PtInRect(&btns[i], pt)) { listButtonAction(i); return 0; }
             return 0;
         }
-        int idx = g.listTop + pt.y / ROW_H;
+        if (pt.y < LIST_HDR_H) return 0;
+        int idx = g.listTop + (pt.y - LIST_HDR_H) / ROW_H;
         if (idx >= 0 && idx < (int)g.pl.size()) {
             g.sel = idx;
             g_dragRow = idx;
@@ -1859,9 +1889,9 @@ static LRESULT CALLBACK ListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         RECT cr;
         GetClientRect(hwnd, &cr);
-        int listH = cr.bottom - LIST_BTN_H;
-        if (pt.y < listH) {
-            int idx = g.listTop + pt.y / ROW_H;
+        int listH = cr.bottom - LIST_BTN_H - LIST_HDR_H;
+        if (pt.y >= LIST_HDR_H && pt.y < LIST_HDR_H + listH) {
+            int idx = g.listTop + (pt.y - LIST_HDR_H) / ROW_H;
             if (idx >= 0 && idx < (int)g.pl.size()) playIndex(idx);
         }
         return 0;
@@ -1896,7 +1926,7 @@ static LRESULT CALLBACK ListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         int count = (int)g.pl.size();
         RECT cr;
         GetClientRect(hwnd, &cr);
-        int listH = cr.bottom - LIST_BTN_H;
+        int listH = cr.bottom - LIST_BTN_H - LIST_HDR_H;
         int vis = listH / ROW_H;
         if (vis < 1) vis = 1;
         switch (wp) {
@@ -2123,6 +2153,14 @@ static LRESULT CALLBACK VizProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_ERASEBKGND:
         return 1;
+    case WM_NCHITTEST:
+        return HTCAPTION;  // the whole window drags (nothing interactive in it)
+    case WM_NCLBUTTONDBLCLK:
+        if (wp == HTCAPTION) { ShowWindow(hwnd, SW_MINIMIZE); return 0; }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    case WM_EXITSIZEMOVE:
+        saveSettings();
+        return 0;
     case WM_TIMER:
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
@@ -2367,6 +2405,10 @@ static LRESULT CALLBACK EqProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
 
+    case WM_EXITSIZEMOVE:
+        saveSettings();
+        return 0;
+
     case WM_CLOSE:
         ShowWindow(hwnd, SW_HIDE);
         g.eqVisible = false;
@@ -2544,16 +2586,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     loadEqSettings();
 
     g.hList = CreateWindowExW(0, L"MqvList", L"MEQUAVAMP Playlist",
-        WS_OVERLAPPEDWINDOW,
+        WS_POPUP,
         g.listX, g.listY, g.listW, g.listH, nullptr, nullptr, hInst, nullptr);
 
-    {
-        DWORD vstyle = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-        RECT wr = { 0, 0, VIZ_CW, VIZ_CH };
-        AdjustWindowRect(&wr, vstyle, FALSE);
-        g.hViz = CreateWindowExW(0, L"MqvViz", L"MEQUAVAMP Visualizer", vstyle,
-            g.vizX, g.vizY, wr.right - wr.left, wr.bottom - wr.top, nullptr, nullptr, hInst, nullptr);
-    }
+    g.hViz = CreateWindowExW(0, L"MqvViz", L"MEQUAVAMP Visualizer",
+        WS_POPUP,
+        g.vizX, g.vizY, VIZ_CW, VIZ_CH, nullptr, nullptr, hInst, nullptr);
 
     g.hEq = CreateWindowExW(0, L"MqvEq", L"MEQUAVAMP Equalizer",
         WS_POPUP | WS_MINIMIZEBOX,
