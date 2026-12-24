@@ -244,7 +244,8 @@ std::wstring displayNameFor(const std::wstring& path) {
 // ---------------------------------------------------------------------
 bool writeId3v23(const std::wstring& path, const std::wstring& title,
                  const std::wstring& artist, const std::wstring& album,
-                 int track, int year) {
+                 int track, int year,
+                 const std::vector<uint8_t>* art, const std::wstring* artMime) {
     HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
@@ -297,6 +298,25 @@ bool writeId3v23(const std::wstring& path, const std::wstring& title,
     addText("TALB", album);
     if (track > 0) addText("TRCK", std::to_wstring(track));
     if (year  > 0) addText("TYER", std::to_wstring(year));
+
+    // re-embed existing album art (APIC) so fixing tags never destroys cover art
+    if (art && !art->empty()) {
+        std::vector<uint8_t> pl;
+        pl.push_back(0x00);                                  // encoding: ISO-8859-1
+        std::string mime = wtou8(artMime ? *artMime : L"");
+        if (mime.empty()) mime = "image/png";
+        for (char c : mime) pl.push_back((uint8_t)c);
+        pl.push_back(0x00);                                  // mime terminator
+        pl.push_back(0x03);                                  // picture type: front cover
+        pl.push_back(0x00);                                  // empty description
+        pl.insert(pl.end(), art->begin(), art->end());
+        body.push_back('A'); body.push_back('P'); body.push_back('I'); body.push_back('C');
+        uint32_t fsz = (uint32_t)pl.size();
+        body.push_back((uint8_t)(fsz >> 24)); body.push_back((uint8_t)(fsz >> 16));
+        body.push_back((uint8_t)(fsz >> 8));  body.push_back((uint8_t)fsz);
+        body.push_back(0x00); body.push_back(0x00);          // flags
+        body.insert(body.end(), pl.begin(), pl.end());
+    }
 
     std::vector<uint8_t> out;
     if (!body.empty()) {

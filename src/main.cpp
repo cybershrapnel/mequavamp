@@ -6,11 +6,14 @@
 #include "tags.h"
 #include "fft.h"
 #include "art.h"
+#include "json.h"
 #include <windowsx.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <commdlg.h>
 #include <random>
+#include <map>
+#include <cctype>
 #include <cmath>
 #include <sstream>
 #include <algorithm>
@@ -119,6 +122,7 @@ static void syncGaplessUi(int newIndex);
 static int  nextIndexAfter(int i);
 static double probeDuration(const std::wstring& path);
 static void ensureDur(int idx);
+static void agentPoll();
 
 // ---------------------------------------------------------------------
 // docking: satellite windows snap to the player's edges and follow it
@@ -606,16 +610,8 @@ static void removeSelected() {
     if (g.hPlayer) InvalidateRect(g.hPlayer, nullptr, FALSE);
 }
 
-static void clearPlaylist() {
+static void clearPlaylistForce() {
     if (g.pl.empty()) return;
-    // Bulk-destructive: one stray click would wipe the whole list forever.
-    // Confirm first, with "No" as the safe default and the count shown.
-    int n = (int)g.pl.size();
-    std::wstring msg = L"Clear the playlist? This deletes all " + std::to_wstring(n) +
-                       (n == 1 ? L" track." : L" tracks.");
-    if (MessageBoxW(g.hPlayer ? g.hPlayer : nullptr, msg.c_str(), L"MEQUAVAMP",
-                    MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES)
-        return;
     g.engine.stopPlayback();
     g.engine.cancelPrep();
     g.pl.clear();
@@ -628,6 +624,18 @@ static void clearPlaylist() {
     updateListCaption();
     if (g.hList) InvalidateRect(g.hList, nullptr, FALSE);
     if (g.hPlayer) InvalidateRect(g.hPlayer, nullptr, FALSE);
+}
+static void clearPlaylist() {
+    if (g.pl.empty()) return;
+    // Bulk-destructive: one stray click would wipe the whole list forever.
+    // Confirm first, with "No" as the safe default and the count shown.
+    int n = (int)g.pl.size();
+    std::wstring msg = L"Clear the playlist? This deletes all " + std::to_wstring(n) +
+                       (n == 1 ? L" track." : L" tracks.");
+    if (MessageBoxW(g.hPlayer ? g.hPlayer : nullptr, msg.c_str(), L"MEQUAVAMP",
+                    MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES)
+        return;
+    clearPlaylistForce();
 }
 
 // ---------------------------------------------------------------------
@@ -1452,6 +1460,7 @@ static LRESULT CALLBACK PlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CREATE:
         SetTimer(hwnd, 1, 250, nullptr); // position / state refresh
         SetTimer(hwnd, 2, 130, nullptr); // marquee
+        SetTimer(hwnd, 3, 400, nullptr); // agent command poll
         DragAcceptFiles(hwnd, TRUE);
         return 0;
 
@@ -1668,6 +1677,8 @@ static LRESULT CALLBACK PlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         } else if (wp == 2) {
             g_marq++;
             InvalidateRect(hwnd, nullptr, FALSE);
+        } else if (wp == 3) {
+            agentPoll();
         }
         return 0;
 
@@ -2994,6 +3005,395 @@ static void toggleSkins() {
     dockFollowAll();
     saveSettings();
     InvalidateRect(g.hPlayer, nullptr, FALSE);
+}
+
+// ---------------------------------------------------------------------
+// AI agent support: file-based JSON command protocol.
+//   An agent drops command files at  %APPDATA%\Mequavamp\agent\incoming\<id>.json
+//   (one JSON object {"cmd":"...", ...}, or an array of them). A 400ms timer
+//   polls, executes each command on the UI thread, writes the result to
+//   agent\outgoing\<id>.json and archives the command to agent\processed\.
+// ---------------------------------------------------------------------
+static std::wstring agentDir() { return appDataDir() + L"\\agent"; }
+static mj::Ptr okR() { auto r = mj::obj(); r->set("ok", mj::boolean(true)); return r; }
+static mj::Ptr errR(const std::string& m) {
+    auto r = mj::obj(); r->set("ok", mj::boolean(false)); r->set("error", mj::string(m)); return r;
+}
+static bool containsNoCase(const std::wstring& hay, const std::wstring& needle) {
+    if (needle.empty()) return true;
+    return lowerWide(hay).find(lowerWide(needle)) != std::wstring::npos;
+}
+
+static void sortPlaylist(const std::string& by) {
+    int n = (int)g.pl.size();
+    if (n < 2) return;
+    std::wstring curPath = (g.cur >= 0 && g.cur < n) ? g.pl[g.cur].path : L"";
+    std::vector<std::wstring> keys(n);
+    if (by == "title" || by == "artist" || by == "album") {
+        for (int i = 0; i < n; i++) {
+            MediaTags t; readMediaTags(g.pl[i].path, t);
+            const std::wstring* v = (by == "title") ? &t.title : (by == "artist") ? &t.artist : &t.album;
+            keys[i] = v->empty() ? g.pl[i].display : *v;
+        }
+    } else if (by == "name" || by == "filename") {
+        for (int i = 0; i < n; i++) keys[i] = baseNameNoExt(g.pl[i].path);
+    } else if (by == "path") {
+        for (int i = 0; i < n; i++) keys[i] = g.pl[i].path;
+    } else {
+        for (int i = 0; i < n; i++) keys[i] = g.pl[i].display;
+    }
+    std::vector<int> idx(n);
+    for (int i = 0; i < n; i++) idx[i] = i;
+    std::stable_sort(idx.begin(), idx.end(), [&](int a, int b) { return keys[a] < keys[b]; });
+    std::vector<PlEntry> old = g.pl;
+    g.pl.assign(n, PlEntry{});
+    for (int i = 0; i < n; i++) g.pl[i] = old[idx[i]];
+    if (!curPath.empty()) {
+        g.cur = -1;
+        for (int i = 0; i < n; i++)
+            if (_wcsicmp(g.pl[i].path.c_str(), curPath.c_str()) == 0) { g.cur = i; break; }
+    }
+    g.shuffle = false;                 // the sorted order becomes the play order
+    rebuildOrder();
+    if (g.cur >= 0) prepFollowing(g.cur);
+    plSave();
+    setCaptionForTrack();
+    updateListCaption();
+    if (g.hList) InvalidateRect(g.hList, nullptr, FALSE);
+    if (g.hPlayer) InvalidateRect(g.hPlayer, nullptr, FALSE);
+}
+
+static mj::Ptr cmdList(const mj::Ptr& cmd) {
+    bool withTags = cmd->getB("tags", false);
+    auto r = okR();
+    auto tracks = mj::arr();
+    for (int i = 0; i < (int)g.pl.size(); i++) {
+        auto t = mj::obj();
+        t->set("index", mj::number(i));
+        t->set("playing", mj::boolean(i == g.cur));
+        t->set("path", mj::string(wtou8(g.pl[i].path)));
+        t->set("display", mj::string(wtou8(g.pl[i].display)));
+        t->set("dur", mj::number(g.pl[i].dur));
+        if (withTags) {
+            MediaTags mt; readMediaTags(g.pl[i].path, mt);
+            t->set("title", mj::string(wtou8(mt.title)));
+            t->set("artist", mj::string(wtou8(mt.artist)));
+            t->set("album", mj::string(wtou8(mt.album)));
+            t->set("track", mj::number(mt.track));
+            t->set("year", mj::number(mt.year));
+        }
+        tracks->push(t);
+    }
+    r->set("tracks", tracks);
+    r->set("count", mj::number((int)g.pl.size()));
+    return r;
+}
+
+static mj::Ptr cmdStatus() {
+    auto r = okR();
+    r->set("playing", mj::boolean(g.engine.isPlaying()));
+    r->set("paused", mj::boolean(g.engine.isPaused()));
+    r->set("hasTrack", mj::boolean(g.engine.hasTrack()));
+    r->set("cur", mj::number(g.cur));
+    r->set("sel", mj::number(g.sel));
+    r->set("count", mj::number((int)g.pl.size()));
+    r->set("position", mj::number(g.engine.position()));
+    r->set("duration", mj::number(g.engine.duration()));
+    r->set("volume", mj::number(g.volume));
+    r->set("shuffle", mj::boolean(g.shuffle));
+    r->set("repeat", mj::number(g.repeat));
+    r->set("codec", mj::string(wtou8(g.engine.codec())));
+    if (g.cur >= 0 && g.cur < (int)g.pl.size()) {
+        r->set("path", mj::string(wtou8(g.pl[g.cur].path)));
+        r->set("display", mj::string(wtou8(g.pl[g.cur].display)));
+    }
+    return r;
+}
+
+static mj::Ptr cmdPlay(const mj::Ptr& cmd) {
+    if (!cmd->find("index")) return errR("play requires 'index'");
+    int i = (int)cmd->getN("index", -1);
+    if (i < 0 || i >= (int)g.pl.size()) return errR("index out of range");
+    playIndex(i);
+    auto r = okR(); r->set("playing", mj::number(g.cur)); return r;
+}
+
+static mj::Ptr cmdAdd(const mj::Ptr& cmd) {
+    std::vector<std::wstring> paths;
+    if (cmd->find("paths") && (*cmd->find("paths"))->isArr()) {
+        for (auto& pp : (*cmd->find("paths"))->arr)
+            if (pp->isStr()) paths.push_back(u8tow(pp->str.c_str()));
+    } else if (cmd->find("path") && (*cmd->find("path"))->isStr()) {
+        paths.push_back(u8tow(cmd->getS("path").c_str()));
+    } else {
+        return errR("add requires 'path' or 'paths'");
+    }
+    expandDroppedPaths(paths);
+    int before = (int)g.pl.size();
+    plAddFiles(paths);
+    auto r = okR();
+    r->set("added", mj::number((int)g.pl.size() - before));
+    r->set("count", mj::number((int)g.pl.size()));
+    return r;
+}
+
+static mj::Ptr cmdRemove(const mj::Ptr& cmd) {
+    if (!cmd->find("index")) return errR("remove requires 'index'");
+    int i = (int)cmd->getN("index", -1);
+    if (i < 0 || i >= (int)g.pl.size()) return errR("index out of range");
+    g.sel = i;
+    removeSelected();
+    auto r = okR(); r->set("count", mj::number((int)g.pl.size())); return r;
+}
+
+static mj::Ptr cmdSort(const mj::Ptr& cmd) {
+    std::string by = cmd->getS("by", "display");
+    for (auto& ch : by) ch = (char)tolower((unsigned char)ch);
+    sortPlaylist(by);
+    auto r = okR(); r->set("sorted", mj::number((int)g.pl.size())); r->set("by", mj::string(by)); return r;
+}
+
+static mj::Ptr cmdBuild(const mj::Ptr& cmd) {
+    int n = (int)g.pl.size();
+    if (n == 0) return errR("playlist is empty");
+    std::vector<int> keep;
+    if (cmd->find("filter") && (*cmd->find("filter"))->isObj()) {
+        const mj::Ptr& f = *cmd->find("filter");
+        std::wstring ac = u8tow(f->getS("artist_contains").c_str());
+        std::wstring tc = u8tow(f->getS("title_contains").c_str());
+        std::wstring lc = u8tow(f->getS("album_contains").c_str());
+        std::wstring pc = u8tow(f->getS("path_contains").c_str());
+        if (ac.empty() && tc.empty() && lc.empty() && pc.empty())
+            return errR("filter needs at least one *_contains field");
+        for (int i = 0; i < n; i++) {
+            MediaTags t; readMediaTags(g.pl[i].path, t);
+            bool ok = true;
+            if (!ac.empty()) ok = ok && containsNoCase(t.artist.empty() ? g.pl[i].display : t.artist, ac);
+            if (!tc.empty()) ok = ok && containsNoCase(t.title.empty()  ? g.pl[i].display : t.title,  tc);
+            if (!lc.empty()) ok = ok && containsNoCase(t.album.empty()  ? g.pl[i].display : t.album,  lc);
+            if (!pc.empty()) ok = ok && containsNoCase(g.pl[i].path, pc);
+            if (ok) keep.push_back(i);
+        }
+    } else if (cmd->find("random") && (*cmd->find("random"))->isObj()) {
+        int count = (int)(*cmd->find("random"))->getN("count", n);
+        if (count > n) count = n;
+        if (count < 0) count = 0;
+        std::vector<int> all(n);
+        for (int i = 0; i < n; i++) all[i] = i;
+        std::mt19937 rng((unsigned)(GetTickCount() ^ GetCurrentProcessId()));
+        std::shuffle(all.begin(), all.end(), rng);
+        all.resize(count);
+        std::sort(all.begin(), all.end());
+        keep = all;
+    } else if (cmd->find("range") && (*cmd->find("range"))->isObj()) {
+        const mj::Ptr& rg = *cmd->find("range");
+        int from = (int)rg->getN("from", 0), to = (int)rg->getN("to", n);
+        if (from < 0) from = 0;
+        if (to > n) to = n;
+        for (int i = from; i < to; i++) keep.push_back(i);
+    } else {
+        return errR("build requires 'filter', 'random', or 'range'");
+    }
+    if (keep.empty()) return errR("build rule matched no tracks");
+    std::wstring curPath = (g.cur >= 0 && g.cur < n) ? g.pl[g.cur].path : L"";
+    std::vector<PlEntry> old = g.pl;
+    g.pl.clear();
+    for (int i : keep) g.pl.push_back(old[i]);
+    if (!curPath.empty()) {
+        g.cur = -1;
+        for (int i = 0; i < (int)g.pl.size(); i++)
+            if (_wcsicmp(g.pl[i].path.c_str(), curPath.c_str()) == 0) { g.cur = i; break; }
+    }
+    if (g.sel >= (int)g.pl.size()) g.sel = (int)g.pl.size() - 1;
+    rebuildOrder();
+    if (g.cur >= 0) prepFollowing(g.cur);
+    plSave();
+    setCaptionForTrack();
+    updateListCaption();
+    if (g.hList) InvalidateRect(g.hList, nullptr, FALSE);
+    if (g.hPlayer) InvalidateRect(g.hPlayer, nullptr, FALSE);
+    auto r = okR(); r->set("kept", mj::number((int)g.pl.size())); return r;
+}
+
+static mj::Ptr cmdDupes() {
+    int n = (int)g.pl.size();
+    std::map<std::wstring, std::vector<int>> groups;
+    for (int i = 0; i < n; i++) {
+        MediaTags t; readMediaTags(g.pl[i].path, t);
+        std::wstring key;
+        if (!t.title.empty() || !t.artist.empty() || !t.album.empty())
+            key = lowerWide(t.title) + L"|" + lowerWide(t.artist) + L"|" + lowerWide(t.album);
+        else
+            key = L"#" + lowerWide(g.pl[i].path);
+        groups[key].push_back(i);
+    }
+    auto r = okR();
+    auto arr = mj::arr();
+    int redundant = 0;
+    for (auto& kv : groups) {
+        if (kv.second.size() < 2) continue;
+        redundant += (int)kv.second.size() - 1;
+        auto grp = mj::obj();
+        grp->set("key", mj::string(wtou8(kv.first)));
+        auto tracks = mj::arr();
+        for (int i : kv.second) {
+            auto t = mj::obj();
+            t->set("index", mj::number(i));
+            t->set("path", mj::string(wtou8(g.pl[i].path)));
+            t->set("display", mj::string(wtou8(g.pl[i].display)));
+            tracks->push(t);
+        }
+        grp->set("tracks", tracks);
+        arr->push(grp);
+    }
+    r->set("groups", arr);
+    r->set("redundant", mj::number(redundant));
+    return r;
+}
+
+static mj::Ptr cmdFixtag(const mj::Ptr& cmd) {
+    std::wstring path;
+    if (cmd->find("index")) {
+        int i = (int)cmd->getN("index", -1);
+        if (i < 0 || i >= (int)g.pl.size()) return errR("index out of range");
+        path = g.pl[i].path;
+    } else if (cmd->find("path") && (*cmd->find("path"))->isStr()) {
+        path = u8tow(cmd->getS("path").c_str());
+    } else return errR("fixtag requires 'index' or 'path'");
+
+    if (extOf(path) != L".mp3") return errR("ID3 tags are only supported for MP3 files");
+
+    MediaTags cur; readMediaTags(path, cur);
+    std::wstring title = cur.title, artist = cur.artist, album = cur.album;
+    int track = cur.track, year = cur.year;
+    if (cmd->find("title"))  title  = u8tow(cmd->getS("title").c_str());
+    if (cmd->find("artist")) artist = u8tow(cmd->getS("artist").c_str());
+    if (cmd->find("album"))  album  = u8tow(cmd->getS("album").c_str());
+    if (cmd->find("track"))  track  = (int)cmd->getN("track", track);
+    if (cmd->find("year"))   year   = (int)cmd->getN("year", year);
+
+    if (!writeId3v23(path, title, artist, album, track, year,
+                     cur.art.empty() ? nullptr : &cur.art, &cur.artMime))
+        return errR("failed to write tags (file may be locked or read-only)");
+
+    for (int i = 0; i < (int)g.pl.size(); i++) {
+        if (_wcsicmp(g.pl[i].path.c_str(), path.c_str()) == 0) {
+            g.pl[i].display = displayNameFor(path);
+            if (i == g.cur) { setCaptionForTrack(); loadArtForCurrent(); }
+        }
+    }
+    updateListCaption();
+    if (g.hList) InvalidateRect(g.hList, nullptr, FALSE);
+    if (g.hPlayer) InvalidateRect(g.hPlayer, nullptr, FALSE);
+    auto r = okR();
+    r->set("title", mj::string(wtou8(title)));
+    r->set("artist", mj::string(wtou8(artist)));
+    r->set("album", mj::string(wtou8(album)));
+    r->set("track", mj::number(track));
+    r->set("year", mj::number(year));
+    return r;
+}
+
+static mj::Ptr agentExec(const mj::Ptr& cmd) {
+    if (!cmd || !cmd->isObj()) return errR("command must be a JSON object");
+    std::string c = cmd->getS("cmd");
+    for (auto& ch : c) ch = (char)tolower((unsigned char)ch);
+
+    if (c == "list")   return cmdList(cmd);
+    if (c == "status") return cmdStatus();
+    if (c == "play")   return cmdPlay(cmd);
+    if (c == "stop")   { stopAll(); return okR(); }
+    if (c == "pause")  { if (g.engine.hasTrack()) { g.engine.setPaused(true);  InvalidateRect(g.hPlayer, nullptr, FALSE); } return okR(); }
+    if (c == "resume" || c == "unpause") { g.engine.setPaused(false); InvalidateRect(g.hPlayer, nullptr, FALSE); return okR(); }
+    if (c == "playpause" || c == "toggle") { togglePlay(); return okR(); }
+    if (c == "next")   { advance(1, false);  return okR(); }
+    if (c == "prev" || c == "previous") { advance(-1, false); return okR(); }
+    if (c == "volume" || c == "vol") {
+        if (!cmd->find("level")) return errR("volume requires 'level' (0-100)");
+        setVol((int)cmd->getN("level", g.volume));
+        auto r = okR(); r->set("volume", mj::number(g.volume)); return r;
+    }
+    if (c == "seek") {
+        double t = cmd->getN("seconds", cmd->getN("position", 0.0));
+        seekCurrent(t);
+        auto r = okR(); r->set("position", mj::number(g.engine.position())); return r;
+    }
+    if (c == "shuffle") {
+        g.shuffle = cmd->getB("on", !g.shuffle);
+        rebuildOrder(); saveSettings();
+        InvalidateRect(g.hPlayer, nullptr, FALSE);
+        if (g.hList) InvalidateRect(g.hList, nullptr, FALSE);
+        auto r = okR(); r->set("shuffle", mj::boolean(g.shuffle)); return r;
+    }
+    if (c == "repeat") {
+        if (cmd->find("mode")) {
+            std::string m = cmd->getS("mode");
+            for (auto& ch : m) ch = (char)tolower((unsigned char)ch);
+            if (m == "off" || m == "0") g.repeat = 0;
+            else if (m == "all" || m == "1") g.repeat = 1;
+            else if (m == "one" || m == "2") g.repeat = 2;
+            else return errR("repeat mode must be off/all/one");
+        } else if (cmd->find("level")) {
+            g.repeat = (int)cmd->getN("level", g.repeat);
+            if (g.repeat < 0 || g.repeat > 2) return errR("repeat level must be 0-2");
+        } else return errR("repeat requires 'mode' or 'level'");
+        saveSettings();
+        InvalidateRect(g.hPlayer, nullptr, FALSE);
+        auto r = okR(); r->set("repeat", mj::number(g.repeat)); return r;
+    }
+    if (c == "clear") { int n = (int)g.pl.size(); clearPlaylistForce(); auto r = okR(); r->set("cleared", mj::number(n)); return r; }
+    if (c == "add")    return cmdAdd(cmd);
+    if (c == "remove" || c == "rm" || c == "del" || c == "delete") return cmdRemove(cmd);
+    if (c == "sort")   return cmdSort(cmd);
+    if (c == "build")  return cmdBuild(cmd);
+    if (c == "dupes" || c == "duplicates") return cmdDupes();
+    if (c == "fixtag" || c == "tag" || c == "settags") return cmdFixtag(cmd);
+    return errR("unknown command: " + c);
+}
+
+static void agentPoll() {
+    std::wstring dir = agentDir();
+    std::wstring inc = dir + L"\\incoming";
+    std::wstring outg = dir + L"\\outgoing";
+    std::wstring done = dir + L"\\processed";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    CreateDirectoryW(inc.c_str(), nullptr);
+    CreateDirectoryW(outg.c_str(), nullptr);
+    CreateDirectoryW(done.c_str(), nullptr);
+
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((inc + L"\\*.json").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    std::vector<std::wstring> files;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) files.push_back(fd.cFileName);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    std::sort(files.begin(), files.end());
+
+    for (auto& fname : files) {
+        std::wstring src = inc + L"\\" + fname;
+        std::string text;
+        if (!readTextFileW(src, text)) continue;
+        mj::Ptr root, result;
+        std::string perr;
+        if (!mj::parse(text, root, perr)) {
+            result = errR("invalid JSON: " + perr);
+        } else if (root->isArr()) {
+            auto results = mj::arr();
+            for (auto& cc : root->arr) results->push(agentExec(cc));
+            result = mj::obj();
+            result->set("ok", mj::boolean(true));
+            result->set("results", results);
+        } else {
+            result = agentExec(root);
+        }
+        writeTextFileW(outg + L"\\" + fname, mj::dump(result, 2));
+        std::wstring dst = done + L"\\" + fname;
+        DeleteFileW(dst.c_str());
+        MoveFileExW(src.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING);
+        logLine(L"agent: ran " + fname);
+    }
 }
 
 // ---------------------------------------------------------------------

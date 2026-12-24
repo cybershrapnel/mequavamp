@@ -93,6 +93,27 @@ int main() {
     check(!has4, "empty write leaves no tags");
     check(extractAudio(readFileBytes(dst)) == origAudio, "audio preserved after empty write");
 
+    // 6. album art survives a tag fix (APIC re-embed) — >16 bytes so the
+    //    reader's "real picture" threshold passes
+    {
+        std::wstring artDst = L"test_id3_art.mp3";
+        std::vector<uint8_t> d = readFileBytes(src);
+        HANDLE ha = CreateFileW(artDst.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                FILE_ATTRIBUTE_NORMAL, nullptr);
+        DWORD wa = 0; WriteFile(ha, d.data(), (DWORD)d.size(), &wa, nullptr); CloseHandle(ha);
+        std::vector<uint8_t> fakeArt(24);
+        for (int i = 0; i < 24; i++) fakeArt[i] = (uint8_t)(0x40 + i);
+        std::wstring mime = L"image/png";
+        check(writeId3v23(artDst, L"With Art", L"Artist", L"", 0, 0, &fakeArt, &mime),
+              "write with art returns true");
+        MediaTags at; readMediaTags(artDst, at);
+        check(at.title == L"With Art", "art-file title");
+        check(at.artist == L"Artist", "art-file artist");
+        check(at.art == fakeArt, "art bytes preserved through fixtag");
+        check(at.artMime == L"image/png", "art mime preserved");
+        DeleteFileW(artDst.c_str());
+    }
+
     DeleteFileW(dst.c_str());
     printf("\nID3 tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

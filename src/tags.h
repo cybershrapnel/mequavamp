@@ -21,4 +21,6 @@ std::wstring displayNameFor(const std::wstring& path);
 // that are empty / <= 0 are omitted. Atomic (temp file + replace). MP3 only.
 bool writeId3v23(const std::wstring& path, const std::wstring& title,
                  const std::wstring& artist, const std::wstring& album,
-                 int track, int year);
+                 int track, int year,
+                 const std::vector<uint8_t>* art = nullptr,
+                 const std::wstring* artMime = nullptr);
