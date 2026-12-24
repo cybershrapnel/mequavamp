@@ -2,3 +2,9 @@ mequavamp.exe
 *.exe
 *.o
 *.obj
+# generated test media (rebuild with tools/make_demo.py + ffmpeg)
+testdemo.wav
+testdemo.mp3
+testtone.wav
+testtone.mp3
+test30.mp3

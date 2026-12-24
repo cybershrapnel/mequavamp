@@ -1,13 +1,17 @@
 # MEQUAVAMP build (MSYS2 ucrt64 / MinGW-w64)
 CXX ?= g++
+WINDRES ?= windres
 CXXFLAGS = -std=gnu++17 -O2 -Wall -DUNICODE -D_UNICODE -municode -Iminimp3
-SRC = src/main.cpp src/decoders.cpp src/engine.cpp src/tags.cpp
+SRC = src/main.cpp src/decoders.cpp src/engine.cpp src/tags.cpp src/eq.cpp
 LIBS = -lgdi32 -luser32 -lcomdlg32 -lshell32 -lole32 -lxaudio2_9
 
-mequavamp.exe: $(SRC) src/common.h src/engine.h src/decoders.h src/tags.h src/fft.h minimp3/minimp3.h
-	$(CXX) $(CXXFLAGS) $(SRC) -o $@ $(LIBS) -mwindows
+res/app_res.o: res/app.rc res/app.ico
+	$(WINDRES) res/app.rc -O coff -o res/app_res.o
+
+mequavamp.exe: $(SRC) res/app_res.o src/common.h src/engine.h src/decoders.h src/tags.h src/fft.h src/eq.h minimp3/minimp3.h
+	$(CXX) $(CXXFLAGS) $(SRC) res/app_res.o -o $@ $(LIBS) -mwindows
 
 clean:
-	rm -f mequavamp.exe
+	rm -f mequavamp.exe res/app_res.o
 
 .PHONY: clean

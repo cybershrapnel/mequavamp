@@ -11,23 +11,36 @@
 #include <commdlg.h>
 #include <random>
 #include <cmath>
+#include <sstream>
+#include <algorithm>
+#include <climits>
+#include <cstring>
+#include <wchar.h>
 
 #define WM_MQ_STREAMEND (WM_APP + 1)
 #define WM_MQ_VOICEERROR (WM_APP + 2)
 
+#define IDI_APPICON 101
+
 constexpr int PW = 275, PH = 110;
 constexpr int VIZ_CW = 275, VIZ_CH = 64;
 constexpr int ROW_H = 16, LIST_BTN_H = 22;
+constexpr int EQW = 216, EQH = 180;
+constexpr int EQ_SLIDERS = 10;
+constexpr int EQ_X0 = 8, EQ_PITCH = 20, EQ_SW = 14;
+constexpr int EQ_SY0 = 40, EQ_SH = 120;
 
-enum Widget { W_NONE = 0, W_PREV, W_PLAY, W_PAUSE, W_STOP, W_NEXT, W_SHUF, W_REP, W_ADD, W_PL, W_VZ };
+enum Widget { W_NONE = 0, W_PREV, W_PLAY, W_PAUSE, W_STOP, W_NEXT, W_SHUF, W_REP, W_EQ, W_PL, W_VZ };
 
 enum {
     ID_PLAYPAUSE = 1001, ID_STOP, ID_PREV, ID_NEXT, ID_ADDF, ID_ADDD,
-    ID_SHUFC, ID_REPC, ID_VIZM, ID_LSTM, ID_EXIT,
+    ID_SHUFC, ID_REPC, ID_VIZM, ID_LSTM, ID_EQM, ID_GHK, ID_EXIT,
     ID_LADD, ID_LDIR, ID_LDEL, ID_LCLR, ID_LSAVE, ID_LLOAD
 };
 
-struct PlEntry { std::wstring path, display; };
+enum { HK_NEXT = 2001, HK_PREV, HK_PLAY, HK_STOP };
+
+struct PlEntry { std::wstring path, display; double dur = 0; };
 
 struct AppState {
     AudioEngine engine;
@@ -38,16 +51,18 @@ struct AppState {
     std::vector<int> order;
     int orderPos = -1;
     int volume = 70;
-    bool vizVisible = false, listVisible = false;
+    bool vizVisible = false, listVisible = false, eqVisible = false;
+    bool globalKeys = true;
     bool noAudio = false;
     std::wstring errMsg;
     DWORD errUntil = 0;
-    HWND hPlayer = nullptr, hList = nullptr, hViz = nullptr;
-    HFONT fLed = nullptr, fUi = nullptr, fSmall = nullptr, fWord = nullptr;
+    HWND hPlayer = nullptr, hList = nullptr, hViz = nullptr, hEq = nullptr;
+    HFONT fLed = nullptr, fUi = nullptr, fSmall = nullptr, fWord = nullptr, fTiny = nullptr;
     std::wstring iniPath, plPath;
     bool exiting = false;
     // startup geometry
-    int startX = 0, startY = 0, listX = 0, listY = 0, listW = 300, listH = 300, vizX = 0, vizY = 0;
+    int startX = 0, startY = 0, listX = 0, listY = 0, listW = 300, listH = 300;
+    int vizX = 0, vizY = 0, eqX = 0, eqY = 0;
 };
 static AppState g;
 
@@ -55,12 +70,18 @@ static int g_hover = W_NONE, g_press = W_NONE;
 static bool g_dragSeek = false, g_dragVol = false;
 static double g_dragFrac = 0;
 static int g_marq = 0;
+static int g_seekHoverX = -1; // seek-bar hover preview (-1 = none)
+// playlist drag-reorder state
+static int g_dragRow = -1;
+static bool g_dragging = false;
+static int g_dragStartY = 0;
+static int g_dragInsert = -1;
 
 // ---------------------------------------------------------------------
 // forward decls
 // ---------------------------------------------------------------------
 static void playIndex(int i);
-static void advance(int dir);
+static void advance(int dir, bool fromEnd = false);
 static void togglePlay();
 static void stopAll();
 static void seekCurrent(double t);
@@ -79,8 +100,14 @@ static void toggleShuffle();
 static void cycleRepeat();
 static void toggleList();
 static void toggleViz();
+static void toggleEq();
 static void saveSettings();
 static void setErrMsg(const std::wstring& m);
+static void applyGlobalKeys();
+static void syncGaplessUi(int newIndex);
+static int  nextIndexAfter(int i);
+static double probeDuration(const std::wstring& path);
+static void ensureDur(int idx);
 
 // ---------------------------------------------------------------------
 // playlist logic
@@ -89,6 +116,23 @@ static void setErrMsg(const std::wstring& m) {
     g.errMsg = m;
     g.errUntil = GetTickCount() + 4000;
     if (g.hPlayer) InvalidateRect(g.hPlayer, nullptr, FALSE);
+}
+
+static double probeDuration(const std::wstring& path) {
+    IDecoder* d = createDecoderForExt(extOf(path));
+    if (!d) return 0;
+    double dur = 0;
+    if (d->open(path, 0.0)) dur = d->duration();
+    d->close();
+    delete d;
+    return dur;
+}
+
+static void ensureDur(int idx) {
+    if (idx < 0 || idx >= (int)g.pl.size()) return;
+    if (g.pl[idx].dur > 0) return;
+    g.pl[idx].dur = probeDuration(g.pl[idx].path);
+    if (g.pl[idx].dur <= 0) g.pl[idx].dur = -1; // probed, unusable
 }
 
 static void rebuildOrder() {
@@ -105,6 +149,55 @@ static void rebuildOrder() {
             if (g.order[k] == g.cur) { g.orderPos = k; break; }
 }
 
+static int nextIndexAfter(int i) {
+    if (g.pl.empty() || i < 0 || i >= (int)g.pl.size()) return -1;
+    if (g.repeat == 2) return i;
+    if (g.order.empty()) rebuildOrder();
+    int pos = -1;
+    for (int k = 0; k < (int)g.order.size(); k++)
+        if (g.order[k] == i) { pos = k; break; }
+    if (pos < 0) return -1;
+    pos++;
+    if (pos >= (int)g.order.size()) {
+        if (g.repeat == 1) pos = 0;
+        else return -1;
+    }
+    return g.order[pos];
+}
+
+static void setCaptionForTrack() {
+    if (!g.hPlayer) return;
+    std::wstring t = L"MEQUAVAMP";
+    if (g.cur >= 0 && g.cur < (int)g.pl.size()) t += L" - " + g.pl[g.cur].display;
+    SetWindowTextW(g.hPlayer, t.c_str());
+}
+
+static void prepFollowing(int i) {
+    int ni = nextIndexAfter(i);
+    if (ni >= 0) g.engine.prepareNext(g.pl[ni].path);
+    else g.engine.cancelPrep();
+}
+
+static void syncGaplessUi(int newIndex) {
+    g.cur = newIndex;
+    g.sel = newIndex;
+    g_marq = 0;
+    for (int k = 0; k < (int)g.order.size(); k++)
+        if (g.order[k] == newIndex) { g.orderPos = k; break; }
+    setCaptionForTrack();
+    if (g.listVisible && g.hList) {
+        RECT cr; GetClientRect(g.hList, &cr);
+        int listH = cr.bottom - LIST_BTN_H;
+        int vis = listH / ROW_H;
+        if (vis < 1) vis = 1;
+        if (newIndex < g.listTop) g.listTop = newIndex;
+        else if (newIndex >= g.listTop + vis) g.listTop = newIndex - vis + 1;
+        InvalidateRect(g.hList, nullptr, FALSE);
+    }
+    prepFollowing(newIndex);
+    InvalidateRect(g.hPlayer, nullptr, FALSE);
+}
+
 static void playIndex(int i) {
     if (i < 0 || i >= (int)g.pl.size()) return;
     if (!g.engine.ready()) { setErrMsg(L"no audio device"); return; }
@@ -112,30 +205,18 @@ static void playIndex(int i) {
         setErrMsg(L"cannot play: " + g.pl[i].display);
         return;
     }
-    g.cur = i;
-    g.sel = i;
-    for (int k = 0; k < (int)g.order.size(); k++)
-        if (g.order[k] == i) { g.orderPos = k; break; }
-    g_marq = 0;
-    if (g.listVisible && g.hList) {
-        RECT cr; GetClientRect(g.hList, &cr);
-        int listH = cr.bottom - LIST_BTN_H;
-        int vis = listH / ROW_H;
-        if (vis < 1) vis = 1;
-        if (i < g.listTop) g.listTop = i;
-        else if (i >= g.listTop + vis) g.listTop = i - vis + 1;
-        InvalidateRect(g.hList, nullptr, FALSE);
-    }
-    InvalidateRect(g.hPlayer, nullptr, FALSE);
+    syncGaplessUi(i);
 }
 
 static void stopAll() {
     g.engine.stopPlayback();
+    g.engine.cancelPrep();
+    setCaptionForTrack();
     InvalidateRect(g.hPlayer, nullptr, FALSE);
     if (g.listVisible && g.hList) InvalidateRect(g.hList, nullptr, FALSE);
 }
 
-static void advance(int dir) {
+static void advance(int dir, bool fromEnd) {
     if (g.pl.empty()) return;
     if (g.order.empty()) rebuildOrder();
     if (g.orderPos < 0) {
@@ -145,26 +226,37 @@ static void advance(int dir) {
         if (g.orderPos >= (int)g.order.size()) {
             if (g.repeat == 1) g.orderPos = 0;
             else {
-                g.engine.stopPlayback();
+                stopAll();
                 g.cur = -1;
                 g.orderPos = -1;
-                InvalidateRect(g.hPlayer, nullptr, FALSE);
-                if (g.listVisible && g.hList) InvalidateRect(g.hList, nullptr, FALSE);
                 return;
             }
         }
         if (g.orderPos < 0) g.orderPos = (int)g.order.size() - 1;
     }
-    playIndex(g.order[g.orderPos]);
+    int ni = g.order[g.orderPos];
+    // gapless: the engine may already hold the next track's head, pre-decoded
+    if (fromEnd) {
+        std::wstring np = g.pl[ni].path;
+        if (g.engine.tryStartPrepared(np)) {
+            syncGaplessUi(ni);
+            return;
+        }
+    }
+    playIndex(ni);
 }
 
 static void trackEnded() {
     if (!g.engine.hasTrack()) return; // raced with a stop
     if (g.repeat == 2) {
-        if (g.cur >= 0) playIndex(g.cur);
+        if (g.cur >= 0) {
+            std::wstring self = g.pl[g.cur].path;
+            if (!g.engine.tryStartPrepared(self)) playIndex(g.cur);
+            else syncGaplessUi(g.cur);
+        }
         return;
     }
-    advance(1);
+    advance(1, true);
 }
 
 static void togglePlay() {
@@ -225,6 +317,13 @@ static void toggleViz() {
     InvalidateRect(g.hPlayer, nullptr, FALSE);
 }
 
+static void toggleEq() {
+    g.eqVisible = !g.eqVisible;
+    if (g.hEq) ShowWindow(g.hEq, g.eqVisible ? SW_SHOW : SW_HIDE);
+    saveSettings();
+    InvalidateRect(g.hPlayer, nullptr, FALSE);
+}
+
 static void plSave() {
     std::string out;
     for (auto& e : g.pl) { out += wtou8(e.path); out += "\n"; }
@@ -235,6 +334,7 @@ static void plLoadFrom(const std::wstring& path) {
     std::string data;
     if (!readTextFileW(path, data)) return; // no playlist yet: fine
     g.engine.stopPlayback();
+    g.engine.cancelPrep();
     g.cur = -1;
     g.sel = -1;
     g.listTop = 0;
@@ -251,13 +351,14 @@ static void plLoadFrom(const std::wstring& path) {
                 PlEntry en;
                 en.path = p;
                 en.display = displayNameFor(p);
-                g.pl.push_back(en);
+                g.pl.push_back(en); // durations probed lazily per visible row
             }
         }
         if (nl == std::string::npos) break;
         i = nl + 1;
     }
     rebuildOrder();
+    setCaptionForTrack();
     updateListCaption();
     if (g.hList) InvalidateRect(g.hList, nullptr, FALSE);
     if (g.hPlayer) InvalidateRect(g.hPlayer, nullptr, FALSE);
@@ -302,6 +403,7 @@ static void removeSelected() {
     if (g.sel >= (int)g.pl.size()) g.sel = (int)g.pl.size() - 1;
     rebuildOrder();
     plSave();
+    setCaptionForTrack();
     updateListCaption();
     if (g.hList) InvalidateRect(g.hList, nullptr, FALSE);
     if (g.hPlayer) InvalidateRect(g.hPlayer, nullptr, FALSE);
@@ -310,12 +412,14 @@ static void removeSelected() {
 static void clearPlaylist() {
     if (g.pl.empty()) return;
     g.engine.stopPlayback();
+    g.engine.cancelPrep();
     g.pl.clear();
     g.cur = -1;
     g.sel = -1;
     g.listTop = 0;
     rebuildOrder();
     plSave();
+    setCaptionForTrack();
     updateListCaption();
     if (g.hList) InvalidateRect(g.hList, nullptr, FALSE);
     if (g.hPlayer) InvalidateRect(g.hPlayer, nullptr, FALSE);
@@ -402,8 +506,18 @@ static void loadPlaylistDialog() {
 static void iniSet(const wchar_t* key, int v) {
     WritePrivateProfileStringW(L"Main", key, std::to_wstring(v).c_str(), g.iniPath.c_str());
 }
+static void iniSetF(const wchar_t* key, float v) {
+    wchar_t b[32];
+    swprintf(b, 32, L"%.1f", v);
+    WritePrivateProfileStringW(L"Main", key, b, g.iniPath.c_str());
+}
 static int iniGet(const wchar_t* key, int def) {
     return (int)GetPrivateProfileIntW(L"Main", key, def, g.iniPath.c_str());
+}
+static float iniGetF(const wchar_t* key, float def) {
+    wchar_t b[32] = {};
+    GetPrivateProfileStringW(L"Main", key, L"", b, 32, g.iniPath.c_str());
+    return b[0] ? (float)_wtof(b) : def;
 }
 
 static void saveSettings() {
@@ -412,6 +526,11 @@ static void saveSettings() {
     iniSet(L"Repeat", g.repeat);
     iniSet(L"ListVisible", g.listVisible ? 1 : 0);
     iniSet(L"VizVisible", g.vizVisible ? 1 : 0);
+    iniSet(L"EqVisible", g.eqVisible ? 1 : 0);
+    iniSet(L"GlobalKeys", g.globalKeys ? 1 : 0);
+    iniSetF(L"EqOn", g.engine.eq().enabled() ? 1.0f : 0.0f);
+    for (int i = 0; i < EQ_SLIDERS; i++)
+        iniSetF((L"EqG" + std::to_wstring(i)).c_str(), g.engine.eq().gain(i));
     RECT r;
     if (g.hPlayer && IsWindow(g.hPlayer)) {
         GetWindowRect(g.hPlayer, &r);
@@ -430,6 +549,11 @@ static void saveSettings() {
         iniSet(L"VX", r.left);
         iniSet(L"VY", r.top);
     }
+    if (g.hEq && g.eqVisible && IsWindow(g.hEq)) {
+        GetWindowRect(g.hEq, &r);
+        iniSet(L"EQX", r.left);
+        iniSet(L"EQY", r.top);
+    }
 }
 
 static void loadSettings() {
@@ -442,6 +566,8 @@ static void loadSettings() {
     g.listH = 300;
     g.vizX = g.startX;
     g.vizY = g.startY - 92;
+    g.eqX = g.startX + PW + 12;
+    g.eqY = g.startY;
 
     g.volume = iniGet(L"Volume", 70);
     if (g.volume < 0) g.volume = 0;
@@ -451,6 +577,8 @@ static void loadSettings() {
     if (g.repeat < 0 || g.repeat > 2) g.repeat = 0;
     g.listVisible = iniGet(L"ListVisible", 0) != 0;
     g.vizVisible = iniGet(L"VizVisible", 0) != 0;
+    g.eqVisible = iniGet(L"EqVisible", 0) != 0;
+    g.globalKeys = iniGet(L"GlobalKeys", 1) != 0;
 
     int px = iniGet(L"PX", INT_MIN), py = iniGet(L"PY", INT_MIN);
     if (px != INT_MIN && py != INT_MIN) { g.startX = px; g.startY = py; }
@@ -463,6 +591,31 @@ static void loadSettings() {
     }
     int vx = iniGet(L"VX", INT_MIN), vy = iniGet(L"VY", INT_MIN);
     if (vx != INT_MIN && vy != INT_MIN) { g.vizX = vx; g.vizY = vy; }
+    int ex = iniGet(L"EQX", INT_MIN), ey = iniGet(L"EQY", INT_MIN);
+    if (ex != INT_MIN && ey != INT_MIN) { g.eqX = ex; g.eqY = ey; }
+}
+
+static void loadEqSettings() {
+    g.engine.eq().setEnabled(iniGetF(L"EqOn", 0.0f) != 0.0f);
+    for (int i = 0; i < EQ_SLIDERS; i++)
+        g.engine.eq().setGain(i, iniGetF((L"EqG" + std::to_wstring(i)).c_str(), 0.0f));
+}
+
+// ---------------------------------------------------------------------
+// global hotkeys
+// ---------------------------------------------------------------------
+static void applyGlobalKeys() {
+    if (!g.hPlayer) return;
+    static const struct { int id; DWORD mod; UINT vk; } hks[] = {
+        { HK_NEXT, MOD_CONTROL | MOD_ALT, VK_RIGHT },
+        { HK_PREV, MOD_CONTROL | MOD_ALT, VK_LEFT },
+        { HK_PLAY, MOD_CONTROL | MOD_ALT, 'P' },
+        { HK_STOP, MOD_CONTROL | MOD_ALT, 'S' },
+    };
+    for (auto& h : hks) {
+        if (g.globalKeys) RegisterHotKey(g.hPlayer, h.id, h.mod, h.vk);
+        else UnregisterHotKey(g.hPlayer, h.id);
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -470,14 +623,14 @@ static void loadSettings() {
 // ---------------------------------------------------------------------
 struct Layout {
     RECT title;
-    RECT bAdd, bPl, bVz;
+    RECT bEq, bPl, bVz;
     RECT track;
     RECT bPrev, bPlay, bPause, bStop, bNext;
+    RECT bShuf, bRep;
     RECT timeR;
     RECT seek;
     RECT vol;
     RECT info;
-    RECT bShuf, bRep;
     RECT stateR;
 };
 
@@ -487,20 +640,20 @@ static Layout computeLayout() {
     int bw = 24, bh = 12, by = 1, gap = 2;
     L.bVz = { PW - 4 - bw, by, PW - 4, by + bh };
     L.bPl = { L.bVz.left - gap - bw, by, L.bVz.left - gap, by + bh };
-    L.bAdd = { L.bPl.left - gap - bw, by, L.bPl.left - gap, by + bh };
+    L.bEq = { L.bPl.left - gap - bw, by, L.bPl.left - gap, by + bh };
     L.track = { 4, 17, PW - 4, 31 };
     L.bPrev = { 4, 33, 22, 49 };
     L.bPlay = { 24, 33, 42, 49 };
     L.bPause = { 44, 33, 62, 49 };
     L.bStop = { 64, 33, 82, 49 };
     L.bNext = { 84, 33, 102, 49 };
-    L.timeR = { 106, 33, PW - 4, 51 };
-    L.seek = { 4, 53, PW - 4, 60 };
-    L.vol = { 18, 64, 140, 71 };
-    L.info = { 146, 62, PW - 4, 73 };
-    L.bShuf = { 154, 78, 174, 90 };
-    L.bRep = { 176, 78, 196, 90 };
-    L.stateR = { 200, 78, PW - 4, 90 };
+    L.bShuf = { 106, 33, 124, 49 };
+    L.bRep = { 126, 33, 144, 49 };
+    L.timeR = { 148, 34, PW - 4, 48 };
+    L.seek = { 4, 52, PW - 4, 61 };
+    L.vol = { 20, 65, 140, 73 };
+    L.info = { 146, 63, PW - 4, 75 };
+    L.stateR = { 196, 80, PW - 4, 92 };
     return L;
 }
 
@@ -513,7 +666,7 @@ static Widget hitWidget(POINT pt) {
     if (PtInRect(&L.bNext, pt)) return W_NEXT;
     if (PtInRect(&L.bShuf, pt)) return W_SHUF;
     if (PtInRect(&L.bRep, pt)) return W_REP;
-    if (PtInRect(&L.bAdd, pt)) return W_ADD;
+    if (PtInRect(&L.bEq, pt)) return W_EQ;
     if (PtInRect(&L.bPl, pt)) return W_PL;
     if (PtInRect(&L.bVz, pt)) return W_VZ;
     return W_NONE;
@@ -531,34 +684,78 @@ static void doWidget(int w) {
     case W_NEXT: advance(1); break;
     case W_SHUF: toggleShuffle(); break;
     case W_REP: cycleRepeat(); break;
-    case W_ADD: addFilesDialog(); break;
+    case W_EQ: toggleEq(); break;
     case W_PL: toggleList(); break;
     case W_VZ: toggleViz(); break;
     default: break;
     }
 }
 
-static void polyFill(HDC dc, POINT* p, COLORREF col) {
+// ---------- drawing helpers ----------
+static void fillGrad(HDC dc, const RECT& r, COLORREF top, COLORREF bottom) {
+    int h = r.bottom - r.top;
+    if (h <= 0) return;
+    for (int y = r.top; y < r.bottom; y++) {
+        double t = (h > 1) ? (double)(y - r.top) / (double)(h - 1) : 0.0;
+        RECT row = { r.left, y, r.right, y + 1 };
+        fillR(dc, row, theme::mix(top, bottom, t));
+    }
+}
+
+static void bevel(HDC dc, const RECT& r, COLORREF light, COLORREF dark) {
+    RECT t = { r.left, r.top, r.right, r.top + 1 };
+    RECT l = { r.left, r.top, r.left + 1, r.bottom };
+    RECT b = { r.left, r.bottom - 1, r.right, r.bottom };
+    RECT rr = { r.right - 1, r.top, r.right, r.bottom };
+    fillR(dc, t, light);
+    fillR(dc, l, light);
+    fillR(dc, b, dark);
+    fillR(dc, rr, dark);
+}
+
+static void polyFill(HDC dc, POINT* p, int n, COLORREF col) {
     HBRUSH ob = (HBRUSH)SelectObject(dc, brushFor(col));
-    Polygon(dc, p, 3);
+    Polygon(dc, p, n);
     SelectObject(dc, ob);
+}
+
+// polyline arc (GDI's Arc() takes endpoint points, not angles)
+static void arcLine(HDC dc, int cx, int cy, int rad, double a0deg, double a1deg, COLORREF col) {
+    HPEN pen = CreatePen(PS_SOLID, 1, col);
+    HPEN old = (HPEN)SelectObject(dc, pen);
+    const double PI = 3.14159265358979;
+    double a0 = a0deg * PI / 180.0, a1 = a1deg * PI / 180.0;
+    int n = 28;
+    LONG px = (LONG)(cx + rad * cos(a0)), py = (LONG)(cy - rad * sin(a0));
+    for (int i = 1; i <= n; i++) {
+        double a = a0 + (a1 - a0) * i / n;
+        LONG qx = (LONG)(cx + rad * cos(a)), qy = (LONG)(cy - rad * sin(a));
+        MoveToEx(dc, px, py, nullptr);
+        LineTo(dc, qx, qy);
+        px = qx; py = qy;
+    }
+    SelectObject(dc, old);
+    DeleteObject(pen);
 }
 
 static void drawTransport(HDC dc, RECT r, int kind, bool hov, bool prs, bool active) {
     COLORREF bg = prs ? theme::mix(theme::PANEL, RGB(0, 0, 0), 0.5)
-                : hov ? theme::mix(theme::PANEL2, RGB(255, 255, 255), 0.07)
+                : hov ? theme::mix(theme::PANEL2, RGB(255, 255, 255), 0.08)
                       : theme::PANEL;
     fillR(dc, r, bg);
-    FrameRect(dc, &r, brushFor(theme::RED_DIM));
+    bevel(dc, r,
+          prs ? theme::mix(theme::PANEL, RGB(0, 0, 0), 0.4) : theme::mix(theme::PANEL2, RGB(255, 255, 255), 0.10),
+          prs ? theme::mix(theme::PANEL, RGB(0, 0, 0), 0.6) : theme::mix(theme::PANEL, RGB(0, 0, 0), 0.45));
     int cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2;
+    if (prs) { cx += 0; cy += 1; }
     COLORREF col = active ? theme::RED_HI
-                        : (hov ? theme::mix(theme::RED, RGB(255, 255, 255), 0.3) : theme::RED);
-    if (prs) col = theme::mix(col, RGB(0, 0, 0), 0.35);
-    POINT p[3];
+                        : (hov ? theme::mix(theme::RED, RGB(255, 255, 255), 0.35) : theme::RED);
+    if (prs) col = theme::mix(col, RGB(0, 0, 0), 0.3);
+    POINT p[4];
     switch (kind) {
     case W_PLAY:
         p[0] = { cx - 3, cy - 5 }; p[1] = { cx - 3, cy + 5 }; p[2] = { cx + 5, cy };
-        polyFill(dc, p, col);
+        polyFill(dc, p, 3, col);
         break;
     case W_PAUSE: {
         RECT a = { cx - 4, cy - 5, cx - 1, cy + 5 };
@@ -575,13 +772,13 @@ static void drawTransport(HDC dc, RECT r, int kind, bool hov, bool prs, bool act
     case W_PREV: { // |<
         RECT bar = { cx - 8, cy - 5, cx - 6, cy + 5 };
         FillRect(dc, &bar, brushFor(col));
-        p[0] = { cx + 1, cy - 5 }; p[1] = { cx + 1, cy + 5 }; p[2] = { cx - 4, cy };
-        polyFill(dc, p, col);
+        p[0] = { cx + 2, cy - 5 }; p[1] = { cx + 2, cy + 5 }; p[2] = { cx - 4, cy };
+        polyFill(dc, p, 3, col);
         break;
     }
     case W_NEXT: { // >|
-        p[0] = { cx - 1, cy - 5 }; p[1] = { cx - 1, cy + 5 }; p[2] = { cx + 4, cy };
-        polyFill(dc, p, col);
+        p[0] = { cx - 2, cy - 5 }; p[1] = { cx - 2, cy + 5 }; p[2] = { cx + 4, cy };
+        polyFill(dc, p, 3, col);
         RECT bar = { cx + 6, cy - 5, cx + 8, cy + 5 };
         FillRect(dc, &bar, brushFor(col));
         break;
@@ -590,11 +787,46 @@ static void drawTransport(HDC dc, RECT r, int kind, bool hov, bool prs, bool act
     }
 }
 
+static void drawToggleGlyph(HDC dc, RECT r, int kind, bool on, bool hov, bool prs) {
+    COLORREF bg = prs ? theme::mix(theme::PANEL, RGB(0, 0, 0), 0.4)
+                : hov ? theme::mix(theme::PANEL2, RGB(255, 255, 255), 0.08)
+                      : theme::PANEL;
+    fillR(dc, r, bg);
+    bevel(dc, r,
+          prs ? theme::mix(theme::PANEL, RGB(0, 0, 0), 0.3) : theme::mix(theme::PANEL2, RGB(255, 255, 255), 0.10),
+          theme::mix(theme::PANEL, RGB(0, 0, 0), 0.45));
+    FrameRect(dc, &r, brushFor(on ? theme::RED : theme::PANEL2));
+    int cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2;
+    COLORREF col = on ? theme::RED_HI : (hov ? theme::TEXT : theme::TEXT_DIM);
+    POINT p[4];
+    if (kind == W_SHUF) {
+        // crossing arrows
+        HPEN pen = CreatePen(PS_SOLID, 1, col);
+        HPEN old = (HPEN)SelectObject(dc, pen);
+        MoveToEx(dc, cx - 6, cy + 3, nullptr); LineTo(dc, cx + 3, cy - 3);
+        MoveToEx(dc, cx - 6, cy - 3, nullptr); LineTo(dc, cx + 3, cy + 3);
+        SelectObject(dc, old);
+        DeleteObject(pen);
+        p[0] = { cx + 7, cy - 3 }; p[1] = { cx + 2, cy - 5 }; p[2] = { cx + 2, cy - 1 };
+        polyFill(dc, p, 3, col);
+        p[0] = { cx + 7, cy + 3 }; p[1] = { cx + 2, cy + 1 }; p[2] = { cx + 2, cy + 5 };
+        polyFill(dc, p, 3, col);
+    } else {
+        // loop arrow: ~300-degree arc + head at the top-right gap
+        arcLine(dc, cx, cy, 5, 80, -210, col);
+        p[0] = { cx + 6, cy - 1 }; p[1] = { cx + 1, cy - 5 }; p[2] = { cx + 1, cy + 1 };
+        polyFill(dc, p, 3, col);
+    }
+}
+
 static void drawTitleBtn(HDC dc, RECT r, const wchar_t* label, bool hov, bool prs, bool active) {
     COLORREF bg = prs ? theme::mix(theme::PANEL, RGB(0, 0, 0), 0.4)
                 : hov ? theme::mix(theme::PANEL2, RGB(255, 255, 255), 0.08)
                       : theme::PANEL2;
     fillR(dc, r, bg);
+    bevel(dc, r,
+          prs ? theme::mix(theme::PANEL, RGB(0, 0, 0), 0.3) : theme::mix(theme::PANEL2, RGB(255, 255, 255), 0.10),
+          theme::mix(theme::PANEL, RGB(0, 0, 0), 0.45));
     FrameRect(dc, &r, brushFor(active ? theme::RED : theme::RED_DIM));
     SelectObject(dc, g.fSmall);
     SetTextColor(dc, (active || hov || prs) ? theme::RED_HI : theme::TEXT_DIM);
@@ -607,38 +839,63 @@ static void drawBar(HDC dc, RECT r, double frac, bool isSeek) {
     fillR(dc, r, theme::LED_BG);
     int w = r.right - r.left;
     int fw = (int)(frac * (double)w);
-    if (fw > 0) {
-        RECT f = { r.left, r.top, r.left + fw, r.bottom };
-        fillR(dc, f, isSeek ? theme::RED : theme::RED_DIM);
-        if (isSeek) {
-            RECT f2 = { r.left, r.top, r.left + fw, r.top + 1 };
-            fillR(dc, f2, theme::mix(theme::RED, RGB(255, 255, 255), 0.15));
+    if (fw > 1) {
+        for (int x = r.left; x < r.left + fw; x++) {
+            double t = (double)(x - r.left) / (double)w;
+            RECT col1 = { x, r.top, x + 1, r.bottom };
+            COLORREF c = isSeek ? theme::mix(theme::RED_DIM, theme::RED, t * 2 > 1 ? 1 : t * 2)
+                                : theme::mix(theme::RED_DIM, theme::RED, 0.55);
+            fillR(dc, col1, c);
         }
+        RECT hi = { r.left, r.top, r.left + fw, r.top + 1 };
+        fillR(dc, hi, theme::mix(theme::RED, RGB(255, 255, 255), isSeek ? 0.22 : 0.12));
     }
     int tx = r.left + fw;
-    if (tx > r.right - 2) tx = r.right - 2;
-    RECT th = { tx, r.top, tx + 2, r.bottom };
-    fillR(dc, th, theme::mix(theme::WHITE, theme::RED_HI, 0.35));
+    if (tx > r.right - 3) tx = r.right - 3;
+    RECT th = { tx, r.top - 1, tx + 3, r.bottom + 1 };
+    fillR(dc, th, theme::mix(theme::WHITE, theme::RED_HI, 0.3));
+    bevel(dc, th, theme::mix(theme::WHITE, theme::RED_HI, 0.55), theme::mix(theme::RED, RGB(0, 0, 0), 0.4));
     FrameRect(dc, &r, brushFor(theme::PANEL2));
 }
 
-static void drawToggle(HDC dc, RECT r, const wchar_t* label, bool on) {
-    fillR(dc, r, on ? theme::mix(theme::SEL_BG, theme::BG, 0.3) : theme::PANEL);
-    FrameRect(dc, &r, brushFor(on ? theme::RED : theme::PANEL2));
-    SelectObject(dc, g.fSmall);
-    SetTextColor(dc, on ? theme::RED_HI : theme::TEXT_DIM);
-    DrawTextW(dc, label, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+static void drawSpeaker(HDC dc, RECT r) {
+    int cx = r.left + 2, cy = (r.top + r.bottom) / 2;
+    COLORREF c = theme::TEXT_DIM;
+    RECT box = { cx, cy - 2, cx + 3, cy + 2 };
+    FillRect(dc, &box, brushFor(c));
+    POINT cone[4] = { { cx + 3, cy - 2 }, { cx + 8, cy - 5 }, { cx + 8, cy + 5 }, { cx + 3, cy + 2 } };
+    polyFill(dc, cone, 4, c);
+    arcLine(dc, cx + 9, cy, 3, 55, -55, c);
+    arcLine(dc, cx + 9, cy, 6, 50, -50, c);
 }
 
 static void drawFangs(HDC dc, int x, int y) {
     RECT gum = { x, y, x + 26, y + 4 };
     fillR(dc, gum, theme::GUM);
-    POINT f1[3] = { { x + 4, y + 4 }, { x + 10, y + 4 }, { x + 7, y + 13 } };
-    POINT f2[3] = { { x + 16, y + 4 }, { x + 22, y + 4 }, { x + 19, y + 13 } };
-    HBRUSH ob = (HBRUSH)SelectObject(dc, brushFor(theme::FANG));
-    Polygon(dc, f1, 3);
-    Polygon(dc, f2, 3);
-    SelectObject(dc, ob);
+    RECT ghi = { x, y, x + 26, y + 1 };
+    fillR(dc, ghi, theme::mix(theme::GUM, RGB(255, 255, 255), 0.12));
+    // curved fangs (5-point polygons)
+    POINT f1[5] = { { x + 3, y + 4 }, { x + 11, y + 4 }, { x + 10, y + 8 }, { x + 7, y + 15 }, { x + 4, y + 8 } };
+    POINT f2[5] = { { x + 15, y + 4 }, { x + 23, y + 4 }, { x + 22, y + 8 }, { x + 19, y + 15 }, { x + 16, y + 8 } };
+    polyFill(dc, f1, 5, theme::FANG);
+    polyFill(dc, f2, 5, theme::FANG);
+    // subtle shading on the right edge of each fang
+    POINT s1[3] = { { x + 9, y + 5 }, { x + 10, y + 8 }, { x + 7, y + 14 } };
+    POINT s2[3] = { { x + 21, y + 5 }, { x + 22, y + 8 }, { x + 19, y + 14 } };
+    polyFill(dc, s1, 3, theme::mix(theme::FANG, theme::GUM, 0.35));
+    polyFill(dc, s2, 3, theme::mix(theme::FANG, theme::GUM, 0.35));
+}
+
+static void drawWordmark(HDC dc, RECT wr) {
+    SelectObject(dc, g.fWord);
+    SetTextColor(dc, RGB(52, 3, 7));
+    RECT g1 = { wr.left + 2, wr.top + 2, wr.right + 2, wr.bottom + 2 };
+    DrawTextW(dc, L"MEQUAVAMP", -1, &g1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SetTextColor(dc, RGB(96, 8, 12));
+    RECT g2 = { wr.left + 1, wr.top + 1, wr.right + 1, wr.bottom + 1 };
+    DrawTextW(dc, L"MEQUAVAMP", -1, &g2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SetTextColor(dc, theme::RED_HI);
+    DrawTextW(dc, L"MEQUAVAMP", -1, &wr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 }
 
 static void drawPlayer(HDC target) {
@@ -653,10 +910,13 @@ static void drawPlayer(HDC target) {
     SetBkMode(dc, TRANSPARENT); // before ANY text: no white boxes behind glyphs
 
     Layout L = computeLayout();
-    fillR(dc, cr, theme::BG);
+    // background: subtle vertical gradient for depth
+    fillGrad(dc, cr, theme::mix(theme::BG, RGB(30, 8, 10), 0.35), theme::BG);
 
     // ---- title bar ----
-    fillR(dc, L.title, theme::PANEL);
+    fillGrad(dc, L.title, theme::mix(theme::PANEL2, RGB(255, 255, 255), 0.06), theme::PANEL);
+    RECT thi = { 0, 0, cw, 1 };
+    fillR(dc, thi, theme::mix(theme::PANEL2, RGB(255, 255, 255), 0.14));
     RECT tline = { 0, 15, cw, 16 };
     fillR(dc, tline, theme::RED_DIM);
     SelectObject(dc, g.fSmall);
@@ -664,11 +924,14 @@ static void drawPlayer(HDC target) {
     RECT tt = L.title;
     tt.left = 4;
     DrawTextW(dc, L"MEQUAVAMP", -1, &tt, DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT);
-    drawTitleBtn(dc, L.bAdd, L"ADD", g_hover == W_ADD, g_press == W_ADD, false);
+    drawTitleBtn(dc, L.bEq, L"EQ", g_hover == W_EQ, g_press == W_EQ, g.eqVisible);
     drawTitleBtn(dc, L.bPl, L"PL", g_hover == W_PL, g_press == W_PL, g.listVisible);
     drawTitleBtn(dc, L.bVz, L"VZ", g_hover == W_VZ, g_press == W_VZ, g.vizVisible);
 
-    // ---- track row (marquee) ----
+    // ---- track row (marquee) with top inner shadow ----
+    RECT shadow = { 0, 16, cw, 17 };
+    fillR(dc, shadow, theme::mix(theme::BG, RGB(0, 0, 0), 0.5));
+
     std::wstring trackText;
     if (!g.errMsg.empty() && GetTickCount() < g.errUntil) trackText = g.errMsg;
     else if (g.cur >= 0 && g.cur < (int)g.pl.size()) trackText = g.pl[g.cur].display;
@@ -680,7 +943,6 @@ static void drawPlayer(HDC target) {
 
     int dcSave = SaveDC(dc);
     IntersectClipRect(dc, L.track.left, L.track.top, L.track.right, L.track.bottom);
-
     SIZE ts;
     GetTextExtentPoint32W(dc, trackText.c_str(), (int)trackText.size(), &ts);
     int avail = L.track.right - L.track.left;
@@ -706,25 +968,50 @@ static void drawPlayer(HDC target) {
     drawTransport(dc, L.bPause, W_PAUSE, g_hover == W_PAUSE, g_press == W_PAUSE, paused);
     drawTransport(dc, L.bStop, W_STOP, g_hover == W_STOP, g_press == W_STOP, false);
     drawTransport(dc, L.bNext, W_NEXT, g_hover == W_NEXT, g_press == W_NEXT, false);
+    drawToggleGlyph(dc, L.bShuf, W_SHUF, g.shuffle, g_hover == W_SHUF, g_press == W_SHUF);
+    drawToggleGlyph(dc, L.bRep, W_REP, g.repeat != 0, g_hover == W_REP, g_press == W_REP);
 
-    // ---- time ----
+    // ---- LED time panel ----
+    fillR(dc, L.timeR, theme::LED_BG);
+    bevel(dc, L.timeR, theme::mix(theme::LED_BG, RGB(0, 0, 0), 0.55), theme::mix(theme::LED_BG, RGB(255, 255, 255), 0.07));
     SelectObject(dc, g.fLed);
-    SetTextColor(dc, theme::LED_TXT);
     double pos = g.engine.position(), dur = g.engine.duration();
     std::wstring tstr;
     if (g_dragSeek && dur > 0) tstr = fmtTime(g_dragFrac * dur) + L" / " + fmtTime(dur);
     else tstr = fmtTime(pos) + L" / " + fmtTime(dur);
-    DrawTextW(dc, tstr.c_str(), -1, &L.timeR, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    RECT tr2 = L.timeR;
+    tr2.right -= 5;
+    SetTextColor(dc, RGB(70, 8, 6));
+    RECT ghost = { tr2.left + 1, tr2.top + 1, tr2.right + 1, tr2.bottom + 1 };
+    DrawTextW(dc, tstr.c_str(), -1, &ghost, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    SetTextColor(dc, theme::LED_TXT);
+    DrawTextW(dc, tstr.c_str(), -1, &tr2, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
 
     // ---- seek + volume ----
     double sfrac = 0;
     if (dur > 0) sfrac = g_dragSeek ? g_dragFrac : (pos / dur);
     drawBar(dc, L.seek, sfrac, true);
     drawBar(dc, L.vol, g.volume / 100.0, false);
-    SelectObject(dc, g.fUi);
-    SetTextColor(dc, theme::TEXT_DIM);
-    RECT note = { 4, 62, 17, 73 };
-    DrawTextW(dc, L"\u266A", -1, &note, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    drawSpeaker(dc, { 4, 63, 18, 75 });
+
+    // seek hover preview
+    if (g_seekHoverX >= 0 && !g_dragSeek && dur > 0 && g.engine.hasTrack()) {
+        double hf = (double)(g_seekHoverX - L.seek.left) / (double)(L.seek.right - L.seek.left);
+        if (hf >= 0 && hf <= 1) {
+            std::wstring ht = fmtTime(hf * dur);
+            SIZE hs;
+            SelectObject(dc, g.fSmall);
+            GetTextExtentPoint32W(dc, ht.c_str(), (int)ht.size(), &hs);
+            int hx = g_seekHoverX - hs.cx / 2 - 4;
+            if (hx < 2) hx = 2;
+            if (hx > cw - hs.cx - 12) hx = cw - hs.cx - 12;
+            RECT hb = { hx, 41, hx + hs.cx + 8, 52 };
+            fillR(dc, hb, theme::LED_BG);
+            FrameRect(dc, &hb, brushFor(theme::RED_DIM));
+            SetTextColor(dc, theme::LED_TXT);
+            DrawTextW(dc, ht.c_str(), -1, &hb, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        }
+    }
 
     // ---- codec info ----
     SelectObject(dc, g.fSmall);
@@ -739,25 +1026,16 @@ static void drawPlayer(HDC target) {
         if (g.engine.bitrateKbps() > 0)
             info += L"  " + std::to_wstring(g.engine.bitrateKbps()) + L"kbps";
         info += (g.engine.sourceChannels() == 1) ? L"  MONO" : L"  STEREO";
+        if (g.engine.eq().enabled() && !g.engine.eq().isFlat()) info += L"  EQ";
     } else {
-        info = g.noAudio ? L"NO AUDIO DEVICE" : L"MEQUAVAMP v1.0";
+        info = g.noAudio ? L"NO AUDIO DEVICE" : L"MEQUAVAMP v2.0";
     }
     DrawTextW(dc, info.c_str(), -1, &L.info, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
-    // ---- bottom: fangs, wordmark, toggles, state ----
-    drawFangs(dc, 6, 80);
-    SelectObject(dc, g.fWord);
-    RECT wr = { 34, 73, 152, 95 };
-    SetTextColor(dc, RGB(70, 4, 8));
-    RECT g1 = { wr.left + 1, wr.top + 1, wr.right + 1, wr.bottom + 1 };
-    DrawTextW(dc, L"MEQUAVAMP", -1, &g1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    RECT g2 = { wr.left - 1, wr.top - 1, wr.right - 1, wr.bottom - 1 };
-    DrawTextW(dc, L"MEQUAVAMP", -1, &g2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    SetTextColor(dc, theme::RED_HI);
-    DrawTextW(dc, L"MEQUAVAMP", -1, &wr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-
-    drawToggle(dc, L.bShuf, L"SH", g.shuffle);
-    drawToggle(dc, L.bRep, L"RP", g.repeat != 0);
+    // ---- bottom: fangs, wordmark, state ----
+    drawFangs(dc, 6, 82);
+    RECT wr = { 36, 76, 154, 98 };
+    drawWordmark(dc, wr);
 
     std::wstring state;
     COLORREF sc;
@@ -766,10 +1044,27 @@ static void drawPlayer(HDC target) {
     else { state = L"PLAYING"; sc = theme::RED_HI; }
     SelectObject(dc, g.fLed);
     SetTextColor(dc, sc);
+    SIZE ss;
+    GetTextExtentPoint32W(dc, state.c_str(), (int)state.size(), &ss);
+    int sx = L.stateR.right - ss.cx;
     DrawTextW(dc, state.c_str(), -1, &L.stateR, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    // status dot left of the text
+    {
+        HBRUSH ob = (HBRUSH)SelectObject(dc, brushFor(sc));
+        HPEN op = (HPEN)SelectObject(dc, GetStockObject(NULL_PEN));
+        int dy = (L.stateR.top + L.stateR.bottom) / 2;
+        Ellipse(dc, sx - 11, dy - 3, sx - 5, dy + 3);
+        SelectObject(dc, op);
+        SelectObject(dc, ob);
+    }
 
     // ---- frame ----
     FrameRect(dc, &cr, brushFor(theme::RED_DIM));
+    RECT inner = { 1, 1, cw - 1, chh - 1 };
+    // subtle inner top highlight
+    RECT ih = { 1, 1, cw - 1, 2 };
+    fillR(dc, ih, theme::mix(theme::BG, RGB(255, 255, 255), 0.05));
+    (void)inner;
 
     BitBlt(target, 0, 0, cw, chh, mem, 0, 0, SRCCOPY);
     SelectObject(mem, oldBmp);
@@ -792,6 +1087,12 @@ static void playerMenuCmd(int cmd) {
     case ID_REPC: cycleRepeat(); break;
     case ID_VIZM: toggleViz(); break;
     case ID_LSTM: toggleList(); break;
+    case ID_EQM: toggleEq(); break;
+    case ID_GHK:
+        g.globalKeys = !g.globalKeys;
+        applyGlobalKeys();
+        saveSettings();
+        break;
     case ID_EXIT:
         if (!g.exiting) { g.exiting = true; saveSettings(); PostQuitMessage(0); }
         break;
@@ -813,7 +1114,7 @@ static LRESULT CALLBACK PlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         ScreenToClient(hwnd, &pt);
         Layout L = computeLayout();
-        if (PtInRect(&L.bAdd, pt) || PtInRect(&L.bPl, pt) || PtInRect(&L.bVz, pt))
+        if (PtInRect(&L.bEq, pt) || PtInRect(&L.bPl, pt) || PtInRect(&L.bVz, pt))
             return HTCLIENT;
         if (pt.y < 15) return HTCAPTION; // system-drag the skinned title bar
         return DefWindowProcW(hwnd, msg, wp, lp);
@@ -841,6 +1142,12 @@ static LRESULT CALLBACK PlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
+        }
+        Layout L = computeLayout();
+        int hoverSeek = PtInRect(&L.seek, pt) ? pt.x : -1;
+        if (hoverSeek != g_seekHoverX) {
+            g_seekHoverX = hoverSeek;
+            InvalidateRect(hwnd, nullptr, FALSE);
         }
         int w = hitWidget(pt);
         if (w != g_hover) {
@@ -932,14 +1239,18 @@ static LRESULT CALLBACK PlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         AppendMenuW(m, MF_STRING, ID_REPC,
             g.repeat == 2 ? L"Repeat One" : g.repeat == 1 ? L"Repeat All" : L"Repeat Off");
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(m, MF_STRING, ID_EQM, L"&Equalizer");
         AppendMenuW(m, MF_STRING, ID_VIZM, L"Visualizer");
         AppendMenuW(m, MF_STRING, ID_LSTM, L"Playlist");
+        AppendMenuW(m, MF_STRING, ID_GHK, L"Global hotkeys");
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(m, MF_STRING, ID_EXIT, L"E&xit");
         CheckMenuItem(m, ID_SHUFC, MF_BYCOMMAND | (g.shuffle ? MF_CHECKED : MF_UNCHECKED));
         CheckMenuItem(m, ID_REPC, MF_BYCOMMAND | (g.repeat ? MF_CHECKED : MF_UNCHECKED));
         CheckMenuItem(m, ID_VIZM, MF_BYCOMMAND | (g.vizVisible ? MF_CHECKED : MF_UNCHECKED));
         CheckMenuItem(m, ID_LSTM, MF_BYCOMMAND | (g.listVisible ? MF_CHECKED : MF_UNCHECKED));
+        CheckMenuItem(m, ID_EQM, MF_BYCOMMAND | (g.eqVisible ? MF_CHECKED : MF_UNCHECKED));
+        CheckMenuItem(m, ID_GHK, MF_BYCOMMAND | (g.globalKeys ? MF_CHECKED : MF_UNCHECKED));
         int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, nullptr);
         DestroyMenu(m);
         if (cmd) playerMenuCmd(cmd);
@@ -949,13 +1260,22 @@ static LRESULT CALLBACK PlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_KEYDOWN:
         switch (wp) {
         case VK_SPACE: togglePlay(); return 0;
-        case 'Z': advance(-1); return 0;
-        case 'X': advance(1); return 0;
+        case 'Z': advance(-1); break;
+        case 'X': advance(1); break;
         case 'S': stopAll(); return 0;
         case VK_UP: setVol(g.volume + 5); return 0;
         case VK_DOWN: setVol(g.volume - 5); return 0;
         case VK_LEFT: seekCurrent(g.engine.position() - 5); return 0;
         case VK_RIGHT: seekCurrent(g.engine.position() + 5); return 0;
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+
+    case WM_HOTKEY:
+        switch (wp) {
+        case HK_NEXT: advance(1); return 0;
+        case HK_PREV: advance(-1); return 0;
+        case HK_PLAY: togglePlay(); return 0;
+        case HK_STOP: stopAll(); return 0;
         }
         return DefWindowProcW(hwnd, msg, wp, lp);
 
@@ -1056,6 +1376,8 @@ static void listButtonAction(int i) {
     }
 }
 
+static int g_hoverListRow = -1;
+
 static void paintList(HWND hwnd, HDC target) {
     RECT cr;
     GetClientRect(hwnd, &cr);
@@ -1065,6 +1387,7 @@ static void paintList(HWND hwnd, HDC target) {
     HBITMAP bmp = CreateCompatibleBitmap(target, cw, chh);
     HBITMAP oldBmp = (HBITMAP)SelectObject(mem, bmp);
     HDC dc = mem;
+    SetBkMode(dc, TRANSPARENT);
 
     int listH = chh - LIST_BTN_H;
     if (listH < ROW_H) listH = ROW_H;
@@ -1077,7 +1400,6 @@ static void paintList(HWND hwnd, HDC target) {
     if (g.listTop > maxTop) g.listTop = maxTop;
     if (g.listTop < 0) g.listTop = 0;
 
-    SetBkMode(dc, TRANSPARENT);
     SelectObject(dc, g.fUi);
     if (count == 0) {
         SetTextColor(dc, theme::TEXT_DIM);
@@ -1088,28 +1410,62 @@ static void paintList(HWND hwnd, HDC target) {
     for (int r = 0; r < vis; r++) {
         int idx = g.listTop + r;
         if (idx >= count) break;
+        ensureDur(idx);
         RECT rr = { 0, r * ROW_H, cw, r * ROW_H + ROW_H };
         bool selRow = idx == g.sel, curRow = idx == g.cur;
+        bool hoverRow = (idx == g_hoverListRow) && !selRow && !curRow;
         COLORREF bg = selRow ? theme::SEL_BG
                     : curRow ? theme::mix(theme::SEL_BG, theme::BG, 0.45)
+                    : hoverRow ? theme::mix(theme::PANEL, theme::BG, 0.35)
                     : ((idx & 1) ? theme::PANEL : theme::BG);
         fillR(dc, rr, bg);
+        if (selRow) {
+            RECT top1 = { 0, rr.top, cw, rr.top + 1 };
+            fillR(dc, top1, theme::mix(theme::SEL_BG, RGB(255, 255, 255), 0.10));
+        }
         SetTextColor(dc, curRow ? theme::RED_HI : (selRow ? theme::TEXT : theme::TEXT_DIM));
+
+        // index number (dim, right-aligned in a 26px column)
+        SelectObject(dc, g.fSmall);
+        SetTextColor(dc, curRow ? theme::mix(theme::RED, theme::TEXT_DIM, 0.5) : theme::mix(theme::TEXT_DIM, theme::BG, 0.35));
+        RECT ir = { 4, rr.top, 30, rr.bottom };
+        std::wstring num = std::to_wstring(idx + 1);
+        DrawTextW(dc, num.c_str(), -1, &ir, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+        // title
+        SelectObject(dc, g.fUi);
+        SetTextColor(dc, curRow ? theme::RED_HI : (selRow ? theme::TEXT : theme::TEXT));
         RECT tr = rr;
-        tr.left += curRow ? 22 : 10;
+        tr.left += curRow ? 40 : 36;
+        tr.right -= 46;
         if (curRow) {
-            POINT pm[3] = { { tr.left - 14, rr.top + 4 }, { tr.left - 14, rr.top + 12 }, { tr.left - 7, rr.top + 8 } };
-            HBRUSH ob = (HBRUSH)SelectObject(dc, brushFor(theme::RED_HI));
-            Polygon(dc, pm, 3);
-            SelectObject(dc, ob);
+            POINT pm[3] = { { tr.left - 12, rr.top + 4 }, { tr.left - 12, rr.top + 12 }, { tr.left - 5, rr.top + 8 } };
+            polyFill(dc, pm, 3, theme::RED_HI);
         }
         DrawTextW(dc, g.pl[idx].display.c_str(), -1, &tr,
                   DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+
+        // duration (right, dim LED-ish)
+        SelectObject(dc, g.fSmall);
+        SetTextColor(dc, curRow ? theme::LED_TXT : theme::mix(theme::TEXT_DIM, theme::BG, 0.25));
+        RECT dr = { cw - 44, rr.top, cw - 6, rr.bottom };
+        std::wstring dtxt = (g.pl[idx].dur > 0) ? fmtTime(g.pl[idx].dur) : L"--:--";
+        DrawTextW(dc, dtxt.c_str(), -1, &dr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
+
+    // drag-reorder insertion line
+    if (g_dragging && g_dragInsert >= 0) {
+        int r = g_dragInsert - g.listTop;
+        if (r >= 0 && r < vis) {
+            int y = r * ROW_H;
+            RECT line = { 30, y, cw - 44, y + 2 };
+            fillR(dc, line, theme::RED_HI);
+        }
     }
 
     // button bar
     RECT bar = { 0, listH, cw, chh };
-    fillR(dc, bar, theme::PANEL2);
+    fillGrad(dc, bar, theme::mix(theme::PANEL2, RGB(255, 255, 255), 0.05), theme::PANEL2);
     RECT sep = { 0, listH, cw, listH + 1 };
     fillR(dc, sep, theme::RED_DIM);
     RECT btns[6];
@@ -1118,7 +1474,7 @@ static void paintList(HWND hwnd, HDC target) {
     SelectObject(dc, g.fSmall);
     for (int i = 0; i < 6; i++) {
         fillR(dc, btns[i], theme::PANEL);
-        FrameRect(dc, &btns[i], brushFor(theme::RED_DIM));
+        bevel(dc, btns[i], theme::mix(theme::PANEL2, RGB(255, 255, 255), 0.10), theme::mix(theme::PANEL, RGB(0, 0, 0), 0.45));
         SetTextColor(dc, theme::TEXT_DIM);
         DrawTextW(dc, labels[i], -1, &btns[i], DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
@@ -1151,7 +1507,7 @@ static LRESULT CALLBACK ListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_GETMINMAXINFO: {
         MINMAXINFO* mmi = (MINMAXINFO*)lp;
-        mmi->ptMinTrackSize.x = 220;
+        mmi->ptMinTrackSize.x = 240;
         mmi->ptMinTrackSize.y = 140;
         return 0;
     }
@@ -1218,6 +1574,44 @@ static LRESULT CALLBACK ListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
 
+    case WM_MOUSEMOVE: {
+        POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        RECT cr;
+        GetClientRect(hwnd, &cr);
+        int listH = cr.bottom - LIST_BTN_H;
+        // drag-reorder tracking
+        if (g_dragRow >= 0) {
+            if (!g_dragging && abs(pt.y - g_dragStartY) > 4) {
+                g_dragging = true;
+                SetCapture(hwnd);
+            }
+            if (g_dragging) {
+                int listH2 = cr.bottom - LIST_BTN_H;
+                int vis = listH2 / ROW_H;
+                if (vis < 1) vis = 1;
+                int count = (int)g.pl.size();
+                int rel = pt.y / ROW_H;
+                int ins = g.listTop + rel;
+                if (pt.y * 2 >= (rel * 2 + 1) * ROW_H) ins++; // lower half of row
+                if (ins < 0) ins = 0;
+                if (ins > count) ins = count;
+                if (ins != g_dragInsert) { g_dragInsert = ins; InvalidateRect(hwnd, nullptr, FALSE); }
+                return 0;
+            }
+        }
+        // hover highlight
+        int hover = -1;
+        if (pt.y < listH) {
+            int idx = g.listTop + pt.y / ROW_H;
+            if (idx >= 0 && idx < (int)g.pl.size()) hover = idx;
+        }
+        if (hover != g_hoverListRow) {
+            g_hoverListRow = hover;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    }
+
     case WM_LBUTTONDOWN: {
         POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         RECT cr;
@@ -1233,9 +1627,51 @@ static LRESULT CALLBACK ListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         int idx = g.listTop + pt.y / ROW_H;
         if (idx >= 0 && idx < (int)g.pl.size()) {
             g.sel = idx;
+            g_dragRow = idx;
+            g_dragStartY = pt.y;
+            g_dragging = false;
+            g_dragInsert = -1;
             InvalidateRect(hwnd, nullptr, FALSE);
         }
         return 0;
+    }
+
+    case WM_LBUTTONUP: {
+        if (g_dragging) {
+            g_dragging = false;
+            ReleaseCapture();
+            int from = g_dragRow, to = g_dragInsert;
+            g_dragRow = -1;
+            g_dragInsert = -1;
+            if (from >= 0 && to >= 0 && from < (int)g.pl.size()) {
+                PlEntry en = g.pl[from];
+                g.pl.erase(g.pl.begin() + from);
+                int insertAt = to;
+                if (from < to) insertAt--;
+                if (insertAt < 0) insertAt = 0;
+                if (insertAt > (int)g.pl.size()) insertAt = (int)g.pl.size();
+                g.pl.insert(g.pl.begin() + insertAt, en);
+                // fix selection / current indices
+                if (g.cur == from) g.cur = insertAt;
+                else {
+                    if (g.cur > from && g.cur <= insertAt) g.cur--;
+                    else if (g.cur >= insertAt && g.cur < from) g.cur++;
+                }
+                if (g.sel == from) g.sel = insertAt;
+                else {
+                    if (g.sel > from && g.sel <= insertAt) g.sel--;
+                    else if (g.sel >= insertAt && g.sel < from) g.sel++;
+                }
+                rebuildOrder();
+                plSave();
+            }
+            g_dragRow = -1;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            if (g.hPlayer) InvalidateRect(g.hPlayer, nullptr, FALSE);
+            return 0;
+        }
+        g_dragRow = -1;
+        return DefWindowProcW(hwnd, msg, wp, lp);
     }
 
     case WM_LBUTTONDBLCLK: {
@@ -1356,6 +1792,9 @@ static LRESULT CALLBACK ListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 // ---------------------------------------------------------------------
 // visualizer window
 // ---------------------------------------------------------------------
+static float g_disp[64], g_peak[64];
+static double g_vizPhase = 0;
+
 static void paintViz(HDC target) {
     RECT cr;
     GetClientRect(g.hViz, &cr);
@@ -1365,9 +1804,37 @@ static void paintViz(HDC target) {
     HBITMAP bmp = CreateCompatibleBitmap(target, cw, chh);
     HBITMAP oldBmp = (HBITMAP)SelectObject(mem, bmp);
 
-    fillR(mem, cr, RGB(6, 2, 3));
-    RECT band = { 0, chh - 12, cw, chh };
-    fillR(mem, band, RGB(24, 5, 8));
+    fillGrad(mem, cr, RGB(8, 3, 4), RGB(4, 1, 2));
+
+    bool live = g.engine.hasTrack() && !g.engine.isPaused();
+    if (!live) {
+        // standby: slow dim wave so the window never looks dead
+        g_vizPhase += 0.045;
+        int mid = (chh - 3) / 2;
+        HPEN pen = CreatePen(PS_SOLID, 1, theme::mix(theme::RED, theme::BG, 0.55));
+        HPEN old = (HPEN)SelectObject(mem, pen);
+        int prevX = 0;
+        int prevY = mid + (int)(sin(prevX * 0.045 + g_vizPhase) * 7.0
+                               + sin(prevX * 0.013 - g_vizPhase * 0.7) * 4.0);
+        for (int x = 2; x < cw; x += 2) {
+            double env = sin(3.14159265 * x / (double)cw);
+            int y = mid + (int)(sin(x * 0.045 + g_vizPhase) * 7.0 * env
+                               + sin(x * 0.013 - g_vizPhase * 0.7) * 4.0 * env);
+            MoveToEx(mem, prevX, prevY, nullptr);
+            LineTo(mem, x, y);
+            prevX = x;
+            prevY = y;
+        }
+        SelectObject(mem, old);
+        DeleteObject(pen);
+        RECT bl = { 0, chh - 2, cw, chh };
+        fillR(mem, bl, theme::RED_DIM);
+        BitBlt(target, 0, 0, cw, chh, mem, 0, 0, SRCCOPY);
+        SelectObject(mem, oldBmp);
+        DeleteObject(bmp);
+        DeleteDC(mem);
+        return;
+    }
 
     // samples -> FFT magnitudes
     static std::vector<float> samples;
@@ -1399,7 +1866,6 @@ static void paintViz(HDC target) {
     // log-spaced bars
     const int NB = 52;
     static double barVal[NB];
-    static float disp[NB], peak[NB];
     int bw = (cw - 8) / NB;
     if (bw < 2) bw = 2;
     double rate = g.engine.rate() > 0 ? g.engine.rate() : 44100;
@@ -1429,24 +1895,31 @@ static void paintViz(HDC target) {
         if (v > 1) v = 1;
         v = std::pow(v, 0.7);
         float tgt = (float)(v * (double)(baseY - 4));
-        disp[b] = std::max(tgt, disp[b] * 0.78f);
-        peak[b] = std::max(peak[b] - 0.5f, disp[b]);
-        int h = (int)disp[b];
+        g_disp[b] = std::max(tgt, g_disp[b] * 0.78f);
+        g_peak[b] = std::max(g_peak[b] - 0.5f, g_disp[b]);
+        int h = (int)g_disp[b];
         if (h < 1) continue;
         int x = 4 + b * bw;
-        RECT bar = { x, baseY - h, x + bw - 1, baseY };
         COLORREF c = theme::mix(theme::RED_DIM, theme::RED_HI, (double)h / (double)(baseY - 4));
+        // glow halo behind the bar
+        RECT halo = { x - 1, baseY - h - 1, x + bw, baseY };
+        fillR(mem, halo, theme::mix(c, RGB(6, 2, 3), 0.55));
+        // main bar
+        RECT bar = { x, baseY - h, x + bw - 1, baseY };
         fillR(mem, bar, c);
         if (h > 2) {
             RECT cap = { x, baseY - h, x + bw - 1, baseY - h + 2 };
             fillR(mem, cap, theme::EMBER);
         }
-        int ph = (int)peak[b];
+        int ph = (int)g_peak[b];
         if (ph > h + 1 && ph < baseY) {
             RECT pk = { x, baseY - ph, x + bw - 1, baseY - ph + 1 };
             fillR(mem, pk, RGB(255, 240, 235));
         }
     }
+    // baseline with glow
+    RECT blGlow = { 0, chh - 4, cw, chh - 2 };
+    fillR(mem, blGlow, theme::mix(theme::RED_DIM, RGB(6, 2, 3), 0.4));
     RECT bl = { 0, chh - 2, cw, chh };
     fillR(mem, bl, theme::RED_DIM);
 
@@ -1484,6 +1957,240 @@ static LRESULT CALLBACK VizProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 // ---------------------------------------------------------------------
+// EQ window
+// ---------------------------------------------------------------------
+static int g_eqDragBand = -1;
+static int g_eqHoverBand = -1;
+
+static RECT eqSliderRect(int i) {
+    int x = EQ_X0 + i * EQ_PITCH;
+    return { x, EQ_SY0, x + EQ_SW, EQ_SY0 + EQ_SH };
+}
+
+static RECT eqOnRect() { return { 8, 18, 44, 34 }; }
+static RECT eqResetRect() { return { EQW - 44, 18, EQW - 8, 34 }; }
+
+static int eqBandAt(POINT pt) {
+    for (int i = 0; i < EQ_SLIDERS; i++) {
+        RECT r = eqSliderRect(i);
+        r.left -= 3; r.right += 3; // forgiving grab area
+        if (PtInRect(&r, pt)) return i;
+    }
+    return -1;
+}
+
+static void eqSetBandFromY(int band, int y) {
+    RECT r = eqSliderRect(band);
+    double frac = (double)(r.bottom - y) / (double)(r.bottom - r.top); // 0 bottom, 1 top
+    if (frac < 0) frac = 0;
+    if (frac > 1) frac = 1;
+    float db = (float)(frac * 2.0 * EqBank::MAX_GAIN_DB - EqBank::MAX_GAIN_DB);
+    // snap to 0 near center
+    if (fabs(db) < 0.4f) db = 0;
+    g.engine.eq().setGain(band, db);
+    saveSettings();
+    InvalidateRect(g.hEq, nullptr, FALSE);
+    if (g.hPlayer) InvalidateRect(g.hPlayer, nullptr, FALSE);
+}
+
+static void paintEq(HDC target) {
+    RECT cr;
+    GetClientRect(g.hEq, &cr);
+    int cw = cr.right, chh = cr.bottom;
+    if (cw <= 0 || chh <= 0) return;
+    HDC mem = CreateCompatibleDC(target);
+    HBITMAP bmp = CreateCompatibleBitmap(target, cw, chh);
+    HBITMAP oldBmp = (HBITMAP)SelectObject(mem, bmp);
+    HDC dc = mem;
+    SetBkMode(dc, TRANSPARENT);
+
+    fillGrad(dc, cr, theme::mix(theme::BG, RGB(30, 8, 10), 0.35), theme::BG);
+
+    // title strip
+    RECT title = { 0, 0, cw, 14 };
+    fillGrad(dc, title, theme::mix(theme::PANEL2, RGB(255, 255, 255), 0.06), theme::PANEL);
+    RECT thi = { 0, 0, cw, 1 };
+    fillR(dc, thi, theme::mix(theme::PANEL2, RGB(255, 255, 255), 0.14));
+    RECT tline = { 0, 14, cw, 15 };
+    fillR(dc, tline, theme::RED_DIM);
+    SelectObject(dc, g.fSmall);
+    SetTextColor(dc, theme::RED_HI);
+    RECT tt = title;
+    tt.left = 4;
+    DrawTextW(dc, L"MEQUAVAMP EQUALIZER", -1, &tt, DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+
+    // ON/OFF LED button
+    bool on = g.engine.eq().enabled();
+    RECT onR = eqOnRect();
+    fillR(dc, onR, on ? theme::mix(theme::SEL_BG, theme::BG, 0.25) : theme::PANEL);
+    bevel(dc, onR, theme::mix(theme::PANEL2, RGB(255, 255, 255), on ? 0.10 : 0.06), theme::mix(theme::PANEL, RGB(0, 0, 0), 0.45));
+    FrameRect(dc, &onR, brushFor(on ? theme::RED : theme::PANEL2));
+    SetTextColor(dc, on ? theme::RED_HI : theme::TEXT_DIM);
+    DrawTextW(dc, on ? L"ON" : L"OFF", -1, &onR, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+    // RESET button
+    RECT rr = eqResetRect();
+    fillR(dc, rr, theme::PANEL);
+    bevel(dc, rr, theme::mix(theme::PANEL2, RGB(255, 255, 255), 0.08), theme::mix(theme::PANEL, RGB(0, 0, 0), 0.45));
+    FrameRect(dc, &rr, brushFor(theme::RED_DIM));
+    SetTextColor(dc, theme::TEXT_DIM);
+    DrawTextW(dc, L"RESET", -1, &rr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+    // 0 dB reference line across the slider area
+    int zeroY = EQ_SY0 + EQ_SH / 2;
+    RECT zl = { EQ_X0 - 2, zeroY, EQ_X0 + EQ_SLIDERS * EQ_PITCH - (EQ_PITCH - EQ_SW) + 2, zeroY + 1 };
+    fillR(dc, zl, theme::mix(theme::TEXT_DIM, theme::BG, 0.55));
+
+    // sliders
+    static const wchar_t* flabels[EQ_SLIDERS] = {
+        L"60", L"170", L"310", L"600", L"1k", L"3k", L"6k", L"12k", L"14k", L"16k"
+    };
+    for (int i = 0; i < EQ_SLIDERS; i++) {
+        RECT r = eqSliderRect(i);
+        // groove
+        int gcx = (r.left + r.right) / 2;
+        RECT groove = { gcx - 2, r.top, gcx + 2, r.bottom };
+        fillR(dc, groove, theme::LED_BG);
+        bevel(dc, groove, theme::mix(theme::LED_BG, RGB(0, 0, 0), 0.5), theme::mix(theme::LED_BG, RGB(255, 255, 255), 0.06));
+        // gain fill from center to thumb
+        float db = g.engine.eq().gain(i);
+        double frac = (double)(db + EqBank::MAX_GAIN_DB) / (2.0 * EqBank::MAX_GAIN_DB);
+        int thumbY = r.bottom - (int)(frac * (r.bottom - r.top)) - 3;
+        COLORREF fillC = on ? theme::mix(theme::RED_DIM, theme::RED, 0.6 + 0.4 * (db > 0 ? 1 : 0))
+                            : theme::mix(theme::RED_DIM, theme::BG, 0.4);
+        if (db > 0) {
+            RECT f1 = { gcx - 2, thumbY + 3, gcx + 2, zeroY };
+            fillR(dc, f1, fillC);
+        } else if (db < 0) {
+            RECT f2 = { gcx - 2, zeroY, gcx + 2, thumbY + 3 };
+            fillR(dc, f2, fillC);
+        }
+        // thumb
+        bool hov = (i == g_eqHoverBand) || (i == g_eqDragBand);
+        RECT thumb = { r.left, thumbY, r.right, thumbY + 6 };
+        fillR(dc, thumb, hov ? theme::RED_HI : theme::RED);
+        bevel(dc, thumb, theme::mix(theme::RED_HI, RGB(255, 255, 255), 0.25), theme::mix(theme::RED, RGB(0, 0, 0), 0.45));
+        // frequency label
+        SelectObject(dc, g.fTiny);
+        SetTextColor(dc, hov ? theme::RED_HI : theme::TEXT_DIM);
+        RECT lr = { r.left - 4, EQ_SY0 + EQ_SH + 3, r.right + 4, EQ_SY0 + EQ_SH + 13 };
+        DrawTextW(dc, flabels[i], -1, &lr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
+
+    FrameRect(dc, &cr, brushFor(theme::RED_DIM));
+    BitBlt(target, 0, 0, cw, chh, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+}
+
+static LRESULT CALLBACK EqProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CREATE:
+        DragAcceptFiles(hwnd, FALSE);
+        return 0;
+
+    case WM_ERASEBKGND:
+        return 1;
+
+    case WM_NCHITTEST: {
+        POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        ScreenToClient(hwnd, &pt);
+        RECT onR = eqOnRect(), rstR = eqResetRect();
+        if (PtInRect(&onR, pt) || PtInRect(&rstR, pt)) return HTCLIENT;
+        if (pt.y < 14) return HTCAPTION;
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+
+    case WM_NCLBUTTONDBLCLK:
+        if (wp == HTCAPTION) { ShowWindow(hwnd, SW_MINIMIZE); return 0; }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+
+    case WM_MOUSEMOVE: {
+        POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        if (g_eqDragBand >= 0) {
+            eqSetBandFromY(g_eqDragBand, pt.y);
+            return 0;
+        }
+        int b = eqBandAt(pt);
+        if (b != g_eqHoverBand) {
+            g_eqHoverBand = b;
+            SetCursor(LoadCursorW(nullptr, b >= 0 ? IDC_HAND : IDC_ARROW));
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    }
+
+    case WM_LBUTTONDOWN: {
+        POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        RECT onR = eqOnRect(), rstR = eqResetRect();
+        if (PtInRect(&onR, pt)) {
+            g.engine.eq().setEnabled(!g.engine.eq().enabled());
+            saveSettings();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            if (g.hPlayer) InvalidateRect(g.hPlayer, nullptr, FALSE);
+            return 0;
+        }
+        if (PtInRect(&rstR, pt)) {
+            g.engine.eq().setFlat();
+            saveSettings();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            if (g.hPlayer) InvalidateRect(g.hPlayer, nullptr, FALSE);
+            return 0;
+        }
+        int b = eqBandAt(pt);
+        if (b >= 0) {
+            g_eqDragBand = b;
+            SetCapture(hwnd);
+            eqSetBandFromY(b, pt.y);
+            return 0;
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+
+    case WM_LBUTTONUP:
+        if (g_eqDragBand >= 0) {
+            g_eqDragBand = -1;
+            ReleaseCapture();
+            return 0;
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+
+    case WM_LBUTTONDBLCLK: {
+        POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        int b = eqBandAt(pt);
+        if (b >= 0) {
+            g.engine.eq().setGain(b, 0.0f);
+            saveSettings();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+
+    case WM_CAPTURECHANGED:
+        g_eqDragBand = -1;
+        return 0;
+
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        paintEq(dc);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+
+    case WM_CLOSE:
+        ShowWindow(hwnd, SW_HIDE);
+        g.eqVisible = false;
+        saveSettings();
+        if (g.hPlayer) InvalidateRect(g.hPlayer, nullptr, FALSE);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// ---------------------------------------------------------------------
 // fonts & entry point
 // ---------------------------------------------------------------------
 static HFONT makeFont(int height, const wchar_t* face, int weight, bool italic) {
@@ -1495,7 +2202,7 @@ static HFONT makeFont(int height, const wchar_t* face, int weight, bool italic) 
     lf.lfOutPrecision = OUT_TT_PRECIS;
     lf.lfClipPrecision = CLIP_DEFAULT_PRECIS;
     lf.lfQuality = ANTIALIASED_QUALITY;
-    lf.lfPitchAndFamily = (face && face[0] == L'C') ? (DEFAULT_PITCH | FF_MODERN) : (DEFAULT_PITCH | FF_SWISS);
+    lf.lfPitchAndFamily = (face && (face[0] == L'C' || face[0] == L'G')) ? (DEFAULT_PITCH | FF_MODERN) : (DEFAULT_PITCH | FF_SWISS);
     wcsncpy(lf.lfFaceName, face, LF_FACESIZE - 1);
     return CreateFontIndirectW(&lf);
 }
@@ -1507,15 +2214,20 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     g.fLed = makeFont(-11, L"Consolas", FW_BOLD, false);
     g.fUi = makeFont(-12, L"Segoe UI", FW_NORMAL, false);
     g.fSmall = makeFont(-10, L"Segoe UI", FW_NORMAL, false);
+    g.fTiny = makeFont(-9, L"Segoe UI", FW_NORMAL, false);
     g.fWord = makeFont(-16, L"Georgia", FW_BOLD, true);
 
     loadSettings();
+
+    HICON hIcon = LoadIconW(hInst, MAKEINTRESOURCEW(IDI_APPICON));
 
     WNDCLASSEXW wc = {};
     wc.cbSize = sizeof(wc);
     wc.hInstance = hInst;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.hbrBackground = nullptr;
+    wc.hIcon = hIcon;
+    wc.hIconSm = hIcon;
 
     wc.lpfnWndProc = PlayerProc;
     wc.lpszClassName = L"MqvPlayer";
@@ -1526,6 +2238,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     wc.lpfnWndProc = VizProc;
     wc.lpszClassName = L"MqvViz";
     RegisterClassExW(&wc);
+    wc.lpfnWndProc = EqProc;
+    wc.lpszClassName = L"MqvEq";
+    RegisterClassExW(&wc);
 
     g.hPlayer = CreateWindowExW(0, L"MqvPlayer", L"MEQUAVAMP",
         WS_POPUP | WS_MINIMIZEBOX,
@@ -1534,21 +2249,35 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
 
     g.noAudio = !g.engine.init(g.hPlayer, WM_MQ_STREAMEND);
     g.engine.setVolume(g.volume / 100.0f);
+    loadEqSettings();
 
     g.hList = CreateWindowExW(0, L"MqvList", L"MEQUAVAMP Playlist",
         WS_OVERLAPPEDWINDOW,
         g.listX, g.listY, g.listW, g.listH, nullptr, nullptr, hInst, nullptr);
-    g.hViz = CreateWindowExW(0, L"MqvViz", L"MEQUAVAMP Visualizer",
-        WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-        g.vizX, g.vizY, VIZ_CW, VIZ_CH + 30, nullptr, nullptr, hInst, nullptr);
+
+    {
+        DWORD vstyle = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        RECT wr = { 0, 0, VIZ_CW, VIZ_CH };
+        AdjustWindowRect(&wr, vstyle, FALSE);
+        g.hViz = CreateWindowExW(0, L"MqvViz", L"MEQUAVAMP Visualizer", vstyle,
+            g.vizX, g.vizY, wr.right - wr.left, wr.bottom - wr.top, nullptr, nullptr, hInst, nullptr);
+    }
+
+    g.hEq = CreateWindowExW(0, L"MqvEq", L"MEQUAVAMP Equalizer",
+        WS_POPUP | WS_MINIMIZEBOX,
+        g.eqX, g.eqY, EQW, EQH, nullptr, nullptr, hInst, nullptr);
 
     plLoadFrom(g.plPath);
     updateListCaption();
+    applyGlobalKeys();
 
     ShowWindow(g.hPlayer, SW_SHOW);
     if (g.listVisible && g.hList) ShowWindow(g.hList, SW_SHOW);
     if (g.vizVisible && g.hViz) ShowWindow(g.hViz, SW_SHOW);
+    if (g.eqVisible && g.hEq) ShowWindow(g.hEq, SW_SHOW);
     UpdateWindow(g.hPlayer);
+
+    logLine(L"=== MEQUAVAMP 2.0 start ===");
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0)) {
@@ -1558,9 +2287,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
 
     saveSettings();
     g.engine.shutdown();
+    applyGlobalKeys(); // unregister
     if (g.fLed) DeleteObject(g.fLed);
     if (g.fUi) DeleteObject(g.fUi);
     if (g.fSmall) DeleteObject(g.fSmall);
+    if (g.fTiny) DeleteObject(g.fTiny);
     if (g.fWord) DeleteObject(g.fWord);
+    logLine(L"=== exit ===");
     return (int)msg.wParam;
 }

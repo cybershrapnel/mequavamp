@@ -1,82 +1,104 @@
 # MEQUAVAMP 🧛
 
-A Winamp-shaped music player with a vampire's appetite. Pure Win32 + GDI +
-XAudio2 + [minimp3](https://github.com/lieff/minimp3) — no frameworks, no
-runtime dependencies, one ~250 KB exe.
+A vampire's jukebox. Winamp-shaped, blood-dark, zero mercy for silence.
 
-## Features
+C++17 / Win32 / GDI / XAudio2 / [minimp3](https://github.com/lieff/minimp3). One
+284 KB exe, no runtime dependencies, no installer.
 
-- **MP3 & WAV playback** — streaming decode (producer thread → 8-buffer pool →
-  XAudio2 float32 source voice), sample-accurate position tracking
-- **Classic transport** — prev / play / pause / stop / next, draggable seek bar,
-  volume bar, LED time readout
-- **Shuffle (SH) & Repeat (RP: off → all → one)** toggles
-- **Playlist window** — add files/folders, drag & drop, double-click to play,
-  keyboard navigation (arrows / Enter / Delete / Home / End / PgUp / PgDn),
-  auto-saved to `%APPDATA%\Mequavamp\playlist.mqp`
-- **Spectrum visualizer** — 1024-point FFT, 52 log-spaced bars with peak caps
-  and auto-gain, separate window (VZ button)
-- **ID3 tags** — ID3v1 + ID3v2.2/2.3/2.4 (title/artist/album), track display
-  shows `Artist - Title`, scrolling marquee for long titles
-- **Seeking** — byte-estimate + decode-discard correction (MP3), exact (WAV)
-- **Hotkeys** (player focused): `Space` play/pause · `Z`/`X` prev/next ·
-  `S` stop · `↑`/`↓` volume · `←`/`→` seek ∓5 s
-- **Right-click menus** on both windows; drop MP3/WAV files onto either window
-- **Remembers everything** — window positions, volume, shuffle/repeat,
-  playlist visibility (`%APPDATA%\Mequavamp\mequavamp.ini`)
-- Skinned title bar: drag anywhere on the top strip, double-click to minimize
+![window](docs/skin.png)
+
+## What it is
+
+The classic three-window layout — skinned main bar, playlist editor, spectrum
+visualizer — plus the things Winamp never had:
+
+- **Gapless playback.** The next track is pre-decoded while the current one
+  plays; the transition swaps voices with no teardown gap (measured < 150 ms,
+  typically ~30 ms). Winamp had audible gaps between tracks. This doesn't.
+- **10-band equalizer** (60 Hz … 16 kHz, ±12 dB, RBJ biquads, soft-clip
+  protection) applied in the decode path — the visualizer shows the EQ'd
+  signal, exactly what the speakers get.
+- **Click-free everything.** Master-volume fades on load/stop/pause/resume;
+  pause stops the voice at a *buffer boundary* so resume is sample-exact
+  (no rewind stutter, no pops).
+- MP3 **and** WAV, ID3v1/v2 tags, drag & drop, global hotkeys, taskbar
+  caption with the current track, rotating debug log.
+
+## Windows
+
+| Window | What's in it |
+|---|---|
+| **MEQUAVAMP** (275×110) | title strip with EQ/PL/VZ buttons, scrolling track title, transport, shuffle/repeat glyphs, LED time panel, seek bar with hover time preview, volume with speaker icon, codec readout, fangs + wordmark + state LED |
+| **Playlist** | index / title / duration columns, now-playing marker, hover rows, drag-to-reorder, ADD/DIR/DEL/CLR/SAVE/LOAD bar, wheel + scrollbar + keyboard nav |
+| **Visualizer** | 52-band log-spaced FFT spectrum (1024-pt, Hann), peak caps, glow, and a standby wave when nothing's playing so it never looks dead |
+| **Equalizer** | 10 sliders (drag, double-click to zero a band), ON/OFF LED, RESET, persisted |
+
+## Controls
+
+- **Space** play/pause · **Z/X** prev/next · **S** stop · **↑/↓** volume · **←/→** seek 5 s
+- **Ctrl+Alt+←/→/P/S** the same, globally (toggle via right-click menu)
+- Drag files onto either window · double-click a playlist row to play
+- Right-click anything for the menu
 
 ## Build
 
-Requires MSYS2 ucrt64 (MinGW-w64 GCC, C++17):
+Needs MSYS2 ucrt64 (`g++`, `windres`):
 
 ```bat
-build.bat        :: or: make
+build.bat
 ```
 
-Output: `mequavamp.exe` (links only system DLLs: gdi32, user32, comdlg32,
-shell32, ole32, xaudio2_9).
+or:
 
-## Run
-
-```bat
-mequavamp.exe
+```bash
+export PATH="/c/msys64/ucrt64/bin:$PATH"
+make
 ```
 
-First run: click `ADD` (or drop files) to fill the playlist, then hit play.
-Two test tones (`testtone.mp3`, `testtone.wav`) ship in the repo folder for a
-quick sound check.
+`g++` exits silently (code 1) unless `/c/msys64/ucrt64/bin` is on PATH — that
+bit me once, it's in the skill now.
 
-## Layout
+Test media is generated, not shipped: `tools/make_icon.py` (the fang icon) and
+`tools/make_demo.py` (a 19 s synthesized Am-F-C-G demo with kick/snare/hats/
+bass/pad/melody). MP3 encoding used ffmpeg; WAV plays natively.
+
+Headless verification harnesses (compile against `src/`, console):
+`test_decoder.cpp` (codec exactness + seek), `test_engine.cpp` (EQ math,
+pause-rate, gapless swap timing, seek, stop — all passing).
+
+## Data
+
+`%APPDATA%\Mequavamp\`: `mequavamp.ini` (settings, needs the `[Main]` header),
+`playlist.mqp` (UTF-8 paths), `mequavamp.log` (rotating at 256 KB).
+
+## Architecture
 
 ```
-src/common.h    theme, string/IO helpers, brush cache
-src/fft.h       iterative radix-2 FFT (visualizer)
-src/tags.h/cpp  ID3v1/v2 tag reading
-src/decoders.h/cpp  MP3 (minimp3) + WAV decoders, streaming, seeking
-src/engine.h/cpp    XAudio2 engine: producer thread, buffer pool, voice cb
-src/main.cpp    all three windows, playlist logic, persistence, menus
-minimp3/        vendored public-domain MP3 decoder
-test_decoder.cpp / test_mp3raw.cpp  headless decoder verification harnesses
+main.cpp    Win32 UI: 4 skinned windows, GDI painting, DnD, hotkeys, INI
+engine.cpp  XAudio2: 8-buffer producer pool, boundary pause, fades,
+            gapless prep thread, absolute position tracking
+decoders    minimp3 (MP3, frame-carry, byte-estimate seek + correction),
+            native RIFF/WAV (8/16/24/32-bit PCM + float32)
+eq.cpp      10-band RBJ biquads, direct-form I, soft-clip
+tags.cpp    ID3v1 + ID3v2 (incl. unsync), UTF-8/ANSI title parsing
+fft.h       iterative radix-2, precomputed tables
 ```
+
+Audio path: decoder → **EQ** → visualizer tap → XAudio2 float32 stereo
+source voice → mastering voice (fades live here) → device.
 
 ## Notes (hard-won)
 
-- **XAudio2 has no `SetPause`.** Pause is implemented as `Stop()` — which
-  *retains* the buffer queue — plus `Start()` to resume rendering exactly
-  where it stopped (verified empirically; the producer thread self-gates
-  because rendering halts → no `OnBufferEnd` → it stays blocked on its
-  buffer event).
+- **XAudio2 has no `SetPause`.** Pause is `Stop()` — which *retains* the
+  buffer queue — plus `Start()`, gated at a buffer boundary so resume is
+  sample-exact. Verified at 1.000× real-time.
 - **COM must be initialized** before `CreateMasteringVoice` (it activates the
-  endpoint enumerator internally); `XAudio2Create` alone does not need it.
-  `engine.cpp` does `CoInitializeEx(MTA)` in `init()` and on the producer
-  thread.
-- **Buffer events are auto-reset.** Manual-reset events left stale signals:
-  the producer would run a pool cycle ahead and overwrite buffers XAudio2 was
-  still rendering (inaudible in timing tests — position stayed perfect — but
-  corrupted audio content). Auto-reset makes each wait consume its signal.
-- MP3 seeking decodes a small correction window after the byte estimate —
-  near-instant for CBR, bounded for VBR. Position is reported absolutely
-  (`landedSec()` + rendered frames), so the time readout survives seeks.
-- GDI: set `SetBkMode(TRANSPARENT)` *before* any `DrawText` on a fresh memory
-  DC, or glyphs get painted on opaque white boxes.
+  endpoint enumerator internally).
+- **Buffer events must be auto-reset.** Manual-reset left stale signals and
+  the producer overwrote live buffers — timing stayed perfect while audio
+  corrupted. Only `fastReturns` instrumentation caught it.
+- **GDI:** `SetBkMode(TRANSPARENT)` before any `DrawText`; `Arc()` takes
+  endpoint *points*, not angles (use a polyline); `Ellipse` uses the selected
+  pen/brush; `PtInRect` takes `POINT` by value.
+- **ICO files are BGR(A).** Getting the channel order wrong paints your
+  blood-dark icon blue-purple.

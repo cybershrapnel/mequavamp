@@ -3,6 +3,7 @@
 #pragma once
 #include "common.h"
 #include "decoders.h"
+#include "eq.h"
 #include <xaudio2.h>
 #include <thread>
 #include <atomic>
@@ -36,7 +37,17 @@ public:
     const std::wstring& currentPath() const { return curPath; }
 
     void setVolume(float v01);
-    float volume() const { return volume_; }
+    float volume() const { return targetVol_; }
+
+    EqBank& eq() { return eq_; }
+
+    // Gapless playback: pre-decode the head of the next track while the
+    // current one plays; tryStartPrepared() swaps in with no voice teardown
+    // gap when the stream ends.
+    void prepareNext(const std::wstring& path);
+    void cancelPrep();
+    bool tryStartPrepared(const std::wstring& expectPath);
+    bool prepBusy() const { return prepState_.load() == 1; }
 
     // Latest ~2048 frames mixed to mono, for the visualizer.
     void grabSamples(std::vector<float>& monoOut);
@@ -63,10 +74,16 @@ private:
     std::atomic<bool> abortFlag{false};
     std::atomic<bool> paused{false};
     std::thread producer;
-    float volume_ = 0.7f;
+    EqBank eq_;
+    float targetVol_ = 0.7f;   // user volume setting (0..1)
+    float curVol_ = 0.0f;      // level the mastering voice is actually at
     bool comInited = false;
     bool closed = false;
     double startOffset_ = 0.0; // seconds skipped by the current load (seek support)
+    std::atomic<bool> pausePending_{false};  // stop the voice at the next buffer boundary
+    std::atomic<bool> producerAlive_{false};
+    bool producerStartSubmitted_ = false;    // gapless: buffers already submitted
+    void rampMaster(float to, int ms);
     CRITICAL_SECTION latestLock;
     std::vector<float> latest; // stereo interleaved, tail of the stream
     HWND notify = nullptr;
@@ -74,6 +91,20 @@ private:
 
     void producerLoop();
     void producerLoopBody();
+
+    // gapless prep slot (written by prep thread, adopted by main thread)
+    struct PrepSlot {
+        std::wstring path;
+        IDecoder* decoder = nullptr;
+        std::vector<std::vector<float>> bufs;
+        std::vector<int> frames;
+        std::vector<bool> eos;
+    };
+    PrepSlot prep_;
+    std::atomic<int> prepState_{0}; // 0 idle, 1 working, 2 ready, 3 failed
+    std::thread prepThread_;
+    void prepLoop();
+    bool createVoice();
     void fillBuffer(int i, int& outFrames, bool& eos);
     void submitBuffer(int i, int frames, bool eos);
     void tearDownVoice();

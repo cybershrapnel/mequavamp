@@ -98,6 +98,40 @@ inline bool readTextFileW(const std::wstring& path, std::string& out) {
     return true;
 }
 
+// ---------- tiny rotating log (%APPDATA%\Mequavamp\mequavamp.log) ----------
+inline void logLine(const std::wstring& line) {
+    static std::wstring path;
+    if (path.empty()) path = appDataDir() + L"\\mequavamp.log";
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    wchar_t ts[48];
+    swprintf(ts, 48, L"[%04d-%02d-%02d %02d:%02d:%02d] ",
+             st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    std::string out = wtou8(ts) + wtou8(line) + "\n";
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        LARGE_INTEGER sz{};
+        GetFileSizeEx(h, &sz);
+        if (sz.QuadPart > 262144) { // rotate: start over
+            CloseHandle(h);
+            DeleteFileW(path.c_str());
+            h = INVALID_HANDLE_VALUE;
+        } else {
+            LARGE_INTEGER end; end.QuadPart = sz.QuadPart;
+            SetFilePointerEx(h, end, nullptr, FILE_BEGIN);
+        }
+    }
+    if (h == INVALID_HANDLE_VALUE)
+        h = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        DWORD got = 0;
+        WriteFile(h, out.data(), (DWORD)out.size(), &got, nullptr);
+        CloseHandle(h);
+    }
+}
+
 // ---------- cached solid brushes ----------
 inline HBRUSH brushFor(COLORREF c) {
     static std::unordered_map<DWORD, HBRUSH> cache;

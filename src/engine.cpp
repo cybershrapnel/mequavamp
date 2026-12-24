@@ -23,7 +23,8 @@ public:
         eng->noteBufferEnd((int)(intptr_t)pBufferContext);
     }
     void STDMETHODCALLTYPE OnLoopEnd(void*) override {}
-    void STDMETHODCALLTYPE OnVoiceError(void*, HRESULT) override {
+    void STDMETHODCALLTYPE OnVoiceError(void*, HRESULT hr) override {
+        logLine(L"voice error 0x" + std::to_wstring((unsigned long)(uint32_t)hr));
         if (eng->notify) PostMessageW(eng->notify, WM_APP + 2, 0, 0);
     }
 
@@ -55,16 +56,19 @@ bool AudioEngine::init(HWND h, UINT msg) {
 
     HRESULT hr = XAudio2Create(&xa, 0, XAUDIO2_DEFAULT_PROCESSOR);
     if (FAILED(hr) || !xa) {
-        if (getenv("MEQ_DEBUG")) fprintf(stderr, "XAudio2Create failed: 0x%08X\n", (unsigned)hr);
-        xa = nullptr; return false;
+        logLine(L"XAudio2Create failed 0x" + std::to_wstring((unsigned long)(uint32_t)hr));
+        xa = nullptr;
+        return false;
     }
     hr = xa->CreateMasteringVoice(&master);
     if (FAILED(hr) || !master) {
-        if (getenv("MEQ_DEBUG")) fprintf(stderr, "CreateMasteringVoice failed: 0x%08X\n", (unsigned)hr);
+        logLine(L"CreateMasteringVoice failed 0x" + std::to_wstring((unsigned long)(uint32_t)hr));
         if (xa) { xa->Release(); xa = nullptr; }
         return false;
     }
-    master->SetVolume(volume_);
+    // Start silent; the first loadAndPlay fades in (no pops).
+    master->SetVolume(0.0f);
+    curVol_ = 0.0f;
     cb = new VoiceCB(this);
 
     bufs.resize(NUM_BUFFERS);
@@ -72,6 +76,7 @@ bool AudioEngine::init(HWND h, UINT msg) {
     events.assign(NUM_BUFFERS, nullptr);
     for (int i = 0; i < NUM_BUFFERS; i++)
         events[i] = CreateEventW(nullptr, FALSE /*auto-reset: wait consumes*/, FALSE, nullptr);
+    logLine(L"audio engine initialized");
     return true;
 }
 
@@ -81,6 +86,7 @@ void AudioEngine::shutdown() {
     if (closed) return;
     closed = true;
     stopPlayback();
+    cancelPrep();
     if (master) { master->DestroyVoice(); master = nullptr; }
     if (xa) { xa->Release(); xa = nullptr; }
     if (cb) { delete cb; cb = nullptr; }
@@ -88,9 +94,25 @@ void AudioEngine::shutdown() {
     events.clear();
     DeleteCriticalSection(&latestLock);
     if (comInited) { CoUninitialize(); comInited = false; }
+    logLine(L"audio engine shutdown");
+}
+
+void AudioEngine::rampMaster(float to, int ms) {
+    if (!master) { curVol_ = to; return; }
+    const int steps = 6;
+    const float from = curVol_;
+    for (int i = 1; i <= steps; i++) {
+        float v = from + (to - from) * (float)i / (float)steps;
+        master->SetVolume(v);
+        curVol_ = v;
+        Sleep(ms / steps);
+    }
+    master->SetVolume(to);
+    curVol_ = to;
 }
 
 void AudioEngine::tearDownVoice() {
+    pausePending_ = false;
     abortFlag = true;
     if (producer.joinable()) {
         for (auto e : events) if (e) SetEvent(e);
@@ -119,6 +141,7 @@ void AudioEngine::fillBuffer(int i, int& outFrames, bool& eos) {
     }
     outFrames = got;
     if (got > 0) {
+        eq_.process(dst, got); // visualizer + speakers see the EQ'd signal
         submittedFrames += got;
         EnterCriticalSection(&latestLock);
         latest.insert(latest.end(), dst, dst + (size_t)got * 2);
@@ -149,74 +172,59 @@ void AudioEngine::producerLoop() {
 }
 
 void AudioEngine::producerLoopBody() {
-    // initial burst: fill the whole pool without waiting
-    for (int i = 0; i < NUM_BUFFERS; i++) {
-        if (abortFlag) return;
-        int frames = 0;
-        bool eos = false;
-        fillBuffer(i, frames, eos);
-        if (frames <= 0) {
-            if (notify) PostMessageW(notify, msgEnd, 0, 0);
-            return;
+    producerAlive_ = true;
+    long long fastReturns = 0, waits = 0;
+
+    if (!producerStartSubmitted_) {
+        // initial burst: fill the whole pool without waiting
+        for (int i = 0; i < NUM_BUFFERS; i++) {
+            if (abortFlag) { producerAlive_ = false; return; }
+            int frames = 0;
+            bool eos = false;
+            fillBuffer(i, frames, eos);
+            if (frames <= 0) {
+                if (notify) PostMessageW(notify, msgEnd, 0, 0);
+                producerAlive_ = false;
+                return;
+            }
+            submitBuffer(i, frames, eos);
+            if (eos) { producerAlive_ = false; return; }
+            if (pausePending_.exchange(false) && voice) voice->Stop(0);
         }
-        submitBuffer(i, frames, eos);
-        if (eos) return;
     }
+    producerStartSubmitted_ = false;
+
     // steady state: wait for each buffer's OnBufferEnd, refill, resubmit
     int idx = 0;
-    long long fastReturns = 0, waits = 0;
     while (!abortFlag) {
         DWORD wBegin = GetTickCount();
         WaitForSingleObject(events[idx], INFINITE);
         waits++;
         if (GetTickCount() - wBegin < 50) fastReturns++;
-        if (abortFlag) {
-            if (getenv("MEQ_DEBUG"))
-                fprintf(stderr, "producer exit: waits=%lld fastReturns=%lld\n", waits, fastReturns);
-            return;
+        if (abortFlag) break;
+        if (pausePending_.exchange(false) && voice) {
+            // Clean boundary: this buffer just finished rendering, so stopping
+            // here (instead of mid-buffer) lets Start() resume with no rewind.
+            voice->Stop(0);
         }
         int frames = 0;
         bool eos = false;
         fillBuffer(idx, frames, eos);
         if (frames <= 0) {
             if (notify) PostMessageW(notify, msgEnd, 0, 0);
-            return;
+            break;
         }
         submitBuffer(idx, frames, eos);
-        if (eos) {
-            if (getenv("MEQ_DEBUG"))
-                fprintf(stderr, "producer EOS exit: waits=%lld fastReturns=%lld\n", waits, fastReturns);
-            return;
-        }
+        if (eos) break;
         idx = (idx + 1) % NUM_BUFFERS;
     }
+    producerAlive_ = false;
+    if (getenv("MEQ_DEBUG"))
+        fprintf(stderr, "producer exit: waits=%lld fastReturns=%lld\n", waits, fastReturns);
 }
 
-bool AudioEngine::loadAndPlay(const std::wstring& path, double startSec) {
-    if (!xa) return false;
-    tearDownVoice();
-    if (decoder) { decoder->close(); delete decoder; decoder = nullptr; }
-    curPath.clear();
-
-    IDecoder* d = createDecoderForExt(extOf(path));
-    if (!d) return false;
-    if (!d->open(path, startSec)) { d->close(); delete d; return false; }
-
-    // validation frame: makes sure the file actually decodes before we
-    // commit to it (also primes the decoder state)
-    float sink[1152 * 2];
-    if (d->decode(sink, 1152) <= 0) { d->close(); delete d; return false; }
-
-    decoder = d;
-    curPath = path;
-    startOffset_ = d->landedSec();
-    rate_ = decoder->rate();
-    if (rate_ < 8000) rate_ = 44100;
-    frameCapacity = (int)(rate_ * BUFFER_SEC) + 1;
-    for (auto& b : bufs) b.assign((size_t)frameCapacity * 2, 0.0f);
-    bufFrames.assign(NUM_BUFFERS, 0);
-
-    // float32 stereo extensible wave format
+// float32 stereo extensible source voice at the current rate_
+bool AudioEngine::createVoice() {
     struct WaveExtensible {
         WAVEFORMATEX Format;
         WORD wValidBitsPerSample;
@@ -238,42 +246,95 @@ bool AudioEngine::loadAndPlay(const std::wstring& path, double startSec) {
     IXAudio2SourceVoice* v = nullptr;
     HRESULT hr = xa->CreateSourceVoice(&v, (const WAVEFORMATEX*)&we, 0, 1.0f, cb, nullptr, nullptr);
     if (FAILED(hr) || !v) {
+        logLine(L"CreateSourceVoice failed 0x" + std::to_wstring((unsigned long)(uint32_t)hr));
         if (v) v->DestroyVoice();
+        return false;
+    }
+    voice = v;
+    voice->Start(0); // source voices do not auto-start; buffers queue until started
+    return true;
+}
+
+bool AudioEngine::loadAndPlay(const std::wstring& path, double startSec) {
+    if (!xa) return false;
+    if (hasTrack()) rampMaster(0.0f, 24); // fade out the old track (no pops)
+    tearDownVoice();
+    if (decoder) { decoder->close(); delete decoder; decoder = nullptr; }
+    curPath.clear();
+
+    IDecoder* d = createDecoderForExt(extOf(path));
+    if (!d) { logLine(L"no decoder for " + path); return false; }
+    if (!d->open(path, startSec)) {
+        logLine(L"open failed: " + path);
+        d->close(); delete d;
+        rampMaster(targetVol_, 24); // keep the master consistent on failure
+        return false;
+    }
+
+    // validation frame: makes sure the file actually decodes before we
+    // commit to it (also primes the decoder state)
+    float sink[1152 * 2];
+    if (d->decode(sink, 1152) <= 0) {
+        logLine(L"decode failed: " + path);
+        d->close(); delete d;
+        rampMaster(targetVol_, 24);
+        return false;
+    }
+
+    decoder = d;
+    curPath = path;
+    startOffset_ = d->landedSec();
+    rate_ = decoder->rate();
+    if (rate_ < 8000) rate_ = 44100;
+    frameCapacity = (int)(rate_ * BUFFER_SEC) + 1;
+    eq_.setRate(rate_);
+    for (auto& b : bufs) b.assign((size_t)frameCapacity * 2, 0.0f);
+    bufFrames.assign(NUM_BUFFERS, 0);
+
+    if (!createVoice()) {
         decoder->close();
         delete decoder;
         decoder = nullptr;
         rate_ = 44100;
         return false;
     }
-    voice = v;
-    voice->Start(0); // source voices do not auto-start; buffers queue until started
 
     for (auto e : events) if (e) ResetEvent(e);
     renderedFrames = 0;
     submittedFrames = 0;
     abortFlag = false;
+    pausePending_ = false;
     paused = false;
     {
         EnterCriticalSection(&latestLock);
         latest.clear();
         LeaveCriticalSection(&latestLock);
     }
+    logLine(L"playing " + path + L" @ " + std::to_wstring((double)startOffset_));
     producer = std::thread([this] { producerLoop(); });
+    rampMaster(targetVol_, 24); // fade in (no pops)
     return true;
 }
 
 void AudioEngine::setPaused(bool p) {
     paused = p;
     // XAudio2 has no SetPause. Stop() retains the buffer queue and Start()
-    // resumes rendering exactly where it stopped (verified empirically).
-    // The producer thread self-gates: rendering halts -> no OnBufferEnd ->
-    // it stays blocked on its buffer event until resume.
+    // resumes rendering exactly where it stopped. To avoid a mid-buffer
+    // stop (which makes Start rewind the partial buffer), the producer stops
+    // the voice at the next buffer boundary instead.
     if (!voice) return;
-    if (p) voice->Stop(0);
-    else   voice->Start(0);
+    if (p) {
+        rampMaster(0.0f, 20); // silence first so the stop is click-free
+        if (producerAlive_) pausePending_ = true;
+        else voice->Stop(0);  // producer already done (EOS): stop directly
+    } else {
+        voice->Start(0);
+        rampMaster(targetVol_, 20);
+    }
 }
 
 void AudioEngine::stopPlayback() {
+    if (hasTrack()) rampMaster(0.0f, 20);
     tearDownVoice();
     if (decoder) { decoder->close(); delete decoder; decoder = nullptr; }
     curPath.clear();
@@ -299,8 +360,13 @@ double AudioEngine::position() const {
 void AudioEngine::setVolume(float v) {
     if (v < 0) v = 0;
     if (v > 1) v = 1;
-    volume_ = v;
-    if (master) master->SetVolume(v);
+    targetVol_ = v;
+    // Apply immediately while audible; while paused/stopped the fade-in
+    // path picks it up on resume.
+    if (master && hasTrack() && !paused.load()) {
+        master->SetVolume(v);
+        curVol_ = v;
+    }
 }
 
 void AudioEngine::noteBufferEnd(int idx) {
@@ -321,4 +387,133 @@ void AudioEngine::grabSamples(std::vector<float>& out) {
             out[i] = 0.5f * (s[i * 2] + s[i * 2 + 1]);
     }
     LeaveCriticalSection(&latestLock);
+}
+
+// =====================================================================
+//  Gapless preparation
+// =====================================================================
+void AudioEngine::prepareNext(const std::wstring& path) {
+    cancelPrep();
+    if (path.empty()) return;
+    prep_.path = path;
+    prepState_ = 1;
+    logLine(L"prepping next: " + path);
+    prepThread_ = std::thread([this] { prepLoop(); });
+}
+
+void AudioEngine::prepLoop() {
+    IDecoder* d = createDecoderForExt(extOf(prep_.path));
+    if (!d) { prepState_ = 3; return; }
+    if (!d->open(prep_.path, 0.0)) {
+        logLine(L"prep open failed: " + prep_.path);
+        d->close(); delete d;
+        prepState_ = 3;
+        return;
+    }
+    const int rate = d->rate();
+    const int cap = (int)(rate * BUFFER_SEC) + 1;
+    std::vector<float> tmp((size_t)cap * 2);
+    for (int i = 0; i < NUM_BUFFERS; i++) {
+        int got = 0;
+        bool eos = false;
+        while (got < cap) {
+            int n = d->decode(tmp.data() + (size_t)got * 2, cap - got);
+            if (n <= 0) { eos = true; break; }
+            got += n;
+        }
+        if (got <= 0) {
+            if (i == 0) { d->close(); delete d; prepState_ = 3; return; }
+            break;
+        }
+        prep_.bufs.emplace_back(tmp.begin(), tmp.begin() + (size_t)got * 2);
+        prep_.frames.push_back(got);
+        prep_.eos.push_back(eos);
+        if (eos) break;
+    }
+    prep_.decoder = d; // ownership transfers to the slot
+    prepState_ = 2;
+}
+
+void AudioEngine::cancelPrep() {
+    if (prepThread_.joinable()) prepThread_.join();
+    if (prep_.decoder) { prep_.decoder->close(); delete prep_.decoder; prep_.decoder = nullptr; }
+    prep_.bufs.clear();
+    prep_.frames.clear();
+    prep_.eos.clear();
+    prep_.path.clear();
+    prepState_ = 0;
+}
+
+bool AudioEngine::tryStartPrepared(const std::wstring& expectPath) {
+    if (prepState_ != 2 || prep_.path != expectPath) return false;
+    if (prepThread_.joinable()) prepThread_.join(); // ready => finished
+
+    // Tear down the finished track's voice/producer (audio already ended:
+    // no fade needed, and the mastering voice keeps running => no gap).
+    abortFlag = true;
+    if (producer.joinable()) {
+        for (auto e : events) if (e) SetEvent(e);
+        producer.join();
+    }
+    abortFlag = false;
+    if (voice) {
+        voice->Stop(0);
+        voice->FlushSourceBuffers();
+        voice->DestroyVoice();
+        voice = nullptr;
+    }
+    if (decoder) { decoder->close(); delete decoder; decoder = nullptr; }
+
+    // Adopt the prepared buffers/decoder.
+    std::wstring path = prep_.path;
+    std::vector<bool> eosFlags = prep_.eos;
+    decoder = prep_.decoder;
+    prep_.decoder = nullptr;
+    bufs = std::move(prep_.bufs);
+    bufFrames = std::move(prep_.frames);
+    prep_.bufs.clear();
+    prep_.frames.clear();
+    prep_.eos.clear();
+    prep_.path.clear();
+    prepState_ = 0;
+
+    curPath = path;
+    startOffset_ = 0.0;
+    rate_ = decoder->rate();
+    if (rate_ < 8000) rate_ = 44100;
+    frameCapacity = (int)(rate_ * BUFFER_SEC) + 1;
+    eq_.setRate(rate_);
+    renderedFrames = 0;
+    submittedFrames = 0;
+    paused = false;
+    pausePending_ = false;
+    {
+        EnterCriticalSection(&latestLock);
+        latest.clear();
+        LeaveCriticalSection(&latestLock);
+    }
+    for (auto e : events) if (e) ResetEvent(e);
+
+    if (!createVoice()) {
+        decoder->close();
+        delete decoder;
+        decoder = nullptr;
+        rate_ = 44100;
+        return false;
+    }
+
+    bool lastEos = false;
+    for (size_t i = 0; i < bufs.size() && (int)i < NUM_BUFFERS; i++) {
+        lastEos = (i < eosFlags.size()) && eosFlags[i];
+        submitBuffer((int)i, bufFrames[i], lastEos);
+    }
+    logLine(L"gapless start " + path);
+
+    if (!lastEos) {
+        producerStartSubmitted_ = true; // buffers already queued; continue decoding
+        producer = std::thread([this] { producerLoop(); });
+    }
+    // If the prepared track was shorter than the pool, everything is already
+    // queued (with EOS) and OnStreamEnd will fire on its own.
+    return true;
 }
