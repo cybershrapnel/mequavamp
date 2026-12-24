@@ -78,6 +78,7 @@ static int g_seekHoverX = -1; // seek-bar hover preview (-1 = none)
 static ArtImage g_art;        // current track's embedded cover art
 static UINT g_msgTaskbarCreated = 0;
 static int g_consecFails = 0;  // auto-skip guard for unplayable tracks
+static HANDLE g_instanceMutex = nullptr;
 // playlist drag-reorder state
 static int g_dragRow = -1;
 static bool g_dragging = false;
@@ -2457,6 +2458,20 @@ static HFONT makeFont(int height, const wchar_t* face, int weight, bool italic) 
 }
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
+    // Single instance: a second launch would double the audio and fight over
+    // the ini/playlist. If one is already running, focus it and exit.
+    g_instanceMutex = CreateMutexW(nullptr, FALSE, L"Local\\MEQUAVAMP_SingleInstance");
+    if (g_instanceMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(g_instanceMutex);
+        g_instanceMutex = nullptr;
+        HWND existing = FindWindowW(L"MqvPlayer", nullptr);
+        if (existing) {
+            ShowWindow(existing, SW_RESTORE);
+            SetForegroundWindow(existing);
+        }
+        return 0;
+    }
+
     g.iniPath = appDataDir() + L"\\mequavamp.ini";
     g.plPath = appDataDir() + L"\\playlist.mqp";
 

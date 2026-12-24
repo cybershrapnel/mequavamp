@@ -26,6 +26,11 @@ visualizer — plus the things Winamp never had:
 - MP3 **and** WAV, ID3v1/v2 tags, drag & drop, global hotkeys, taskbar
   caption with the current track, rotating debug log.
 
+Built to survive real use: **single-instance** (a second launch focuses the
+running one instead of doubling the audio), unplayable files are **skipped
+automatically** (loop-guarded), multichannel WAVs are **downmixed** rather
+than rejected, and a **system-tray** icon keeps it reachable when minimized.
+
 ## Windows
 
 | Window | What's in it |
