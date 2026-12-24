@@ -36,12 +36,12 @@ constexpr int EQ_SLIDERS = 10;
 constexpr int EQ_X0 = 8, EQ_PITCH = 20, EQ_SW = 14;
 constexpr int EQ_SY0 = 40, EQ_SH = 120;
 
-enum Widget { W_NONE = 0, W_PREV, W_PLAY, W_PAUSE, W_STOP, W_NEXT, W_SHUF, W_REP, W_EQ, W_PL, W_VZ, W_AA, W_SKIN };
+enum Widget { W_NONE = 0, W_PREV, W_PLAY, W_PAUSE, W_STOP, W_NEXT, W_SHUF, W_REP, W_EQ, W_PL, W_VZ, W_AA, W_SKIN, W_MAG };
 
 enum {
     ID_PLAYPAUSE = 1001, ID_STOP, ID_PREV, ID_NEXT, ID_ADDF, ID_ADDD,
     ID_SHUFC, ID_REPC, ID_VIZM, ID_LSTM, ID_EQM, ID_ARTM, ID_GHK, ID_EXIT,
-    ID_LADD, ID_LDIR, ID_LDEL, ID_LCLR, ID_LSAVE, ID_LLOAD, ID_SKNM
+    ID_LADD, ID_LDIR, ID_LDEL, ID_LCLR, ID_LSAVE, ID_LLOAD, ID_SKNM, ID_MAGM
 };
 
 enum { HK_NEXT = 2001, HK_PREV, HK_PLAY, HK_STOP };
@@ -65,6 +65,7 @@ struct AppState {
     DWORD errUntil = 0;
     HWND hPlayer = nullptr, hList = nullptr, hViz = nullptr, hEq = nullptr, hArt = nullptr, hSkins = nullptr;
     HFONT fLed = nullptr, fUi = nullptr, fSmall = nullptr, fWord = nullptr, fTiny = nullptr;
+    HFONT pfUi = nullptr, pfSmall = nullptr, pfTiny = nullptr;  // player-only 1x set
     std::wstring iniPath, plPath;
     bool exiting = false;
     // startup geometry
@@ -114,6 +115,7 @@ static void toggleViz();
 static void toggleEq();
 static void toggleArt();
 static void toggleSkins();
+static void toggleMagnets();
 static void loadArtForCurrent();
 static void saveSettings();
 static void setErrMsg(const std::wstring& m);
@@ -129,6 +131,9 @@ static void agentPoll();
 // ---------------------------------------------------------------------
 // dock side: 0 = free, 1 = left, 2 = right, 3 = top, 4 = bottom (vs player)
 static int g_dockList = 0, g_dockViz = 0, g_dockEq = 0, g_dockArt = 0, g_dockSkins = 0;
+static bool g_magnets = true;  // magnetic sticky docking on/off
+static int g_uiScale = 1;      // satellite UI scale: 1 / 2 / 3
+static inline int S(int v) { return v * g_uiScale; }
 
 static int* dockSlotFor(HWND hwnd) {
     if (hwnd == g.hList) return &g_dockList;
@@ -174,6 +179,7 @@ static void dockReposition(HWND sat, int side, const RECT& m) {
 }
 
 static void dockFollowRect(const RECT& m) {
+    if (!g_magnets) return;  // magnets off: satellites stay put
     if (g.hList && g_dockList && g.listVisible) dockReposition(g.hList, g_dockList, m);
     if (g.hViz  && g_dockViz  && g.vizVisible)  dockReposition(g.hViz,  g_dockViz,  m);
     if (g.hEq   && g_dockEq   && g.eqVisible)   dockReposition(g.hEq,   g_dockEq,   m);
@@ -200,6 +206,14 @@ static void onSatelliteMoved(HWND hwnd) {
         if (side) dockReposition(hwnd, side, m);
     }
     saveSettings();
+}
+
+// Magnetic docking toggle. Off: windows move freely (no snap, no follow).
+static void toggleMagnets() {
+    g_magnets = !g_magnets;
+    if (!g_magnets) { g_dockList = g_dockViz = g_dockEq = g_dockArt = g_dockSkins = 0; }
+    saveSettings();
+    InvalidateRect(g.hPlayer, nullptr, FALSE);
 }
 
 // ---------------------------------------------------------------------
@@ -794,6 +808,8 @@ static void saveSettings() {
     iniSet(L"ArtDock", g_dockArt);
     iniSet(L"SkinsDock", g_dockSkins);
     iniSetStr(L"Skin", g_skin.name);
+    iniSet(L"Magnets", g_magnets ? 1 : 0);
+    iniSet(L"UiScale", g_uiScale);
 }
 
 static void loadSettings() {
@@ -854,6 +870,10 @@ static void loadSettings() {
     if (g_dockArt < 0 || g_dockArt > 4) g_dockArt = 0;
     if (g_dockSkins < 0 || g_dockSkins > 4) g_dockSkins = 0;
     g_pendingSkin = iniGetStr(L"Skin", L"Blood Moon");
+    g_magnets = iniGet(L"Magnets", 1) != 0;
+    g_uiScale = iniGet(L"UiScale", 1);
+    if (g_uiScale < 1) g_uiScale = 1;
+    if (g_uiScale > 3) g_uiScale = 3;
 }
 
 static void loadEqSettings() {
@@ -884,7 +904,7 @@ static void applyGlobalKeys() {
 // ---------------------------------------------------------------------
 struct Layout {
     RECT title;
-    RECT bAa, bEq, bPl, bVz, bSkn;
+    RECT bAa, bEq, bPl, bVz, bSkn, bMag;
     RECT track;
     RECT bPrev, bPlay, bPause, bStop, bNext;
     RECT bShuf, bRep;
@@ -898,12 +918,13 @@ struct Layout {
 static Layout computeLayout() {
     Layout L;
     L.title = { 0, 0, PW, 15 };
-    int bw = 24, bh = 12, by = 1, gap = 2;
+    int bw = 22, bh = 12, by = 1, gap = 1;   // 8 title buttons must fit beside the wordmark
     L.bVz = { PW - 4 - bw, by, PW - 4, by + bh };
     L.bPl = { L.bVz.left - gap - bw, by, L.bVz.left - gap, by + bh };
     L.bEq = { L.bPl.left - gap - bw, by, L.bPl.left - gap, by + bh };
     L.bAa = { L.bEq.left - gap - bw, by, L.bEq.left - gap, by + bh };
     L.bSkn = { L.bAa.left - gap - bw, by, L.bAa.left - gap, by + bh };
+    L.bMag = { L.bSkn.left - gap - bw, by, L.bSkn.left - gap, by + bh };
     L.track = { 4, 17, PW - 4, 31 };
     L.bPrev = { 4, 33, 22, 49 };
     L.bPlay = { 24, 33, 42, 49 };
@@ -934,6 +955,7 @@ static Widget hitWidget(POINT pt) {
     if (PtInRect(&L.bPl, pt)) return W_PL;
     if (PtInRect(&L.bVz, pt)) return W_VZ;
     if (PtInRect(&L.bSkn, pt)) return W_SKIN;
+    if (PtInRect(&L.bMag, pt)) return W_MAG;
     return W_NONE;
 }
 
@@ -954,6 +976,7 @@ static void doWidget(int w) {
     case W_VZ: toggleViz(); break;
     case W_AA: toggleArt(); break;
     case W_SKIN: toggleSkins(); break;
+    case W_MAG: toggleMagnets(); break;
     default: break;
     }
 }
@@ -1095,7 +1118,7 @@ static void drawTitleBtn(HDC dc, RECT r, const wchar_t* label, bool hov, bool pr
           prs ? theme::mix(theme::PANEL, RGB(0, 0, 0), 0.3) : theme::mix(theme::PANEL2, RGB(255, 255, 255), 0.10),
           theme::mix(theme::PANEL, RGB(0, 0, 0), 0.45));
     FrameRect(dc, &r, brushFor(active ? theme::RED : theme::RED_DIM));
-    SelectObject(dc, g.fSmall);
+    SelectObject(dc, g.pfSmall);
     SetTextColor(dc, (active || hov || prs) ? theme::RED_HI : theme::TEXT_DIM);
     DrawTextW(dc, label, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 }
@@ -1186,7 +1209,7 @@ static void drawPlayer(HDC target) {
     fillR(dc, thi, theme::mix(theme::PANEL2, RGB(255, 255, 255), 0.14));
     RECT tline = { 0, 15, cw, 16 };
     fillR(dc, tline, theme::RED_DIM);
-    SelectObject(dc, g.fSmall);
+    SelectObject(dc, g.pfSmall);
     SetTextColor(dc, theme::RED_HI);
     RECT tt = L.title;
     tt.left = 4;
@@ -1196,6 +1219,7 @@ static void drawPlayer(HDC target) {
     drawTitleBtn(dc, L.bPl, L"PL", g_hover == W_PL, g_press == W_PL, g.listVisible);
     drawTitleBtn(dc, L.bVz, L"VZ", g_hover == W_VZ, g_press == W_VZ, g.vizVisible);
     drawTitleBtn(dc, L.bSkn, L"SKN", g_hover == W_SKIN, g_press == W_SKIN, g.skinsVisible);
+    drawTitleBtn(dc, L.bMag, L"MAG", g_hover == W_MAG, g_press == W_MAG, g_magnets);
 
     // ---- track row (marquee) with top inner shadow ----
     RECT shadow = { 0, 16, cw, 17 };
@@ -1207,7 +1231,7 @@ static void drawPlayer(HDC target) {
     else if (!g.pl.empty()) trackText = L"— playlist ready —";
     else trackText = L"add tracks, then press play";
 
-    SelectObject(dc, g.fUi);
+    SelectObject(dc, g.pfUi);
     SetTextColor(dc, theme::TEXT);
 
     int dcSave = SaveDC(dc);
@@ -1269,7 +1293,7 @@ static void drawPlayer(HDC target) {
         if (hf >= 0 && hf <= 1) {
             std::wstring ht = fmtTime(hf * dur);
             SIZE hs;
-            SelectObject(dc, g.fSmall);
+            SelectObject(dc, g.pfSmall);
             GetTextExtentPoint32W(dc, ht.c_str(), (int)ht.size(), &hs);
             int hx = g_seekHoverX - hs.cx / 2 - 4;
             if (hx < 2) hx = 2;
@@ -1283,7 +1307,7 @@ static void drawPlayer(HDC target) {
     }
 
     // ---- codec info ----
-    SelectObject(dc, g.fSmall);
+    SelectObject(dc, g.pfSmall);
     SetTextColor(dc, theme::TEXT_DIM);
     std::wstring info;
     if (g.engine.hasTrack()) {
@@ -1385,6 +1409,7 @@ static void playerMenuCmd(int cmd) {
     case ID_VIZM: toggleViz(); break;
     case ID_LSTM: toggleList(); break;
     case ID_EQM: toggleEq(); break;
+    case ID_MAGM: toggleMagnets(); break;
     case ID_ARTM: toggleArt(); break;
     case ID_SKNM: toggleSkins(); break;
     case ID_GHK:
@@ -1472,7 +1497,8 @@ static LRESULT CALLBACK PlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         ScreenToClient(hwnd, &pt);
         Layout L = computeLayout();
         if (PtInRect(&L.bAa, pt) || PtInRect(&L.bEq, pt) ||
-            PtInRect(&L.bPl, pt) || PtInRect(&L.bVz, pt) || PtInRect(&L.bSkn, pt))
+            PtInRect(&L.bPl, pt) || PtInRect(&L.bVz, pt) || PtInRect(&L.bSkn, pt) ||
+            PtInRect(&L.bMag, pt))
             return HTCLIENT;
         if (pt.y < 15) return HTCAPTION; // system-drag the skinned title bar
         return DefWindowProcW(hwnd, msg, wp, lp);
@@ -1616,6 +1642,7 @@ static LRESULT CALLBACK PlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         AppendMenuW(m, MF_STRING, ID_VIZM, L"Visualizer");
         AppendMenuW(m, MF_STRING, ID_LSTM, L"Playlist");
         AppendMenuW(m, MF_STRING, ID_SKNM, L"&Skins...");
+        AppendMenuW(m, MF_STRING, ID_MAGM, L"Magnetic &docking");
         AppendMenuW(m, MF_STRING, ID_GHK, L"Global hotkeys");
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(m, MF_STRING, ID_EXIT, L"E&xit");
@@ -1625,6 +1652,7 @@ static LRESULT CALLBACK PlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         CheckMenuItem(m, ID_LSTM, MF_BYCOMMAND | (g.listVisible ? MF_CHECKED : MF_UNCHECKED));
         CheckMenuItem(m, ID_EQM, MF_BYCOMMAND | (g.eqVisible ? MF_CHECKED : MF_UNCHECKED));
         CheckMenuItem(m, ID_SKNM, MF_BYCOMMAND | (g.skinsVisible ? MF_CHECKED : MF_UNCHECKED));
+        CheckMenuItem(m, ID_MAGM, MF_BYCOMMAND | (g_magnets ? MF_CHECKED : MF_UNCHECKED));
         CheckMenuItem(m, ID_GHK, MF_BYCOMMAND | (g.globalKeys ? MF_CHECKED : MF_UNCHECKED));
         int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, nullptr);
         DestroyMenu(m);
@@ -3413,6 +3441,16 @@ static HFONT makeFont(int height, const wchar_t* face, int weight, bool italic) 
     return CreateFontIndirectW(&lf);
 }
 
+// Satellite UI fonts live at g_uiScale; the player keeps its own 1x set (pf*).
+static void recreateScaledFonts() {
+    if (g.fUi) DeleteObject(g.fUi);
+    if (g.fSmall) DeleteObject(g.fSmall);
+    if (g.fTiny) DeleteObject(g.fTiny);
+    g.fUi = makeFont(-12 * g_uiScale, L"Segoe UI", FW_NORMAL, false);
+    g.fSmall = makeFont(-10 * g_uiScale, L"Segoe UI", FW_NORMAL, false);
+    g.fTiny = makeFont(-9 * g_uiScale, L"Segoe UI", FW_NORMAL, false);
+}
+
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     // Single instance: a second launch would double the audio and fight over
     // the ini/playlist. If one is already running, focus it and exit.
@@ -3432,12 +3470,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     g.plPath = appDataDir() + L"\\playlist.mqp";
 
     g.fLed = makeFont(-11, L"Consolas", FW_BOLD, false);
-    g.fUi = makeFont(-12, L"Segoe UI", FW_NORMAL, false);
-    g.fSmall = makeFont(-10, L"Segoe UI", FW_NORMAL, false);
-    g.fTiny = makeFont(-9, L"Segoe UI", FW_NORMAL, false);
+    g.pfUi = makeFont(-12, L"Segoe UI", FW_NORMAL, false);
+    g.pfSmall = makeFont(-10, L"Segoe UI", FW_NORMAL, false);
+    g.pfTiny = makeFont(-9, L"Segoe UI", FW_NORMAL, false);
     g.fWord = makeFont(-16, L"Georgia", FW_BOLD, true);
 
     loadSettings();
+    recreateScaledFonts();  // satellite fonts at the persisted UI scale
     artGdiplusStartup();
 
     HICON hIcon = LoadIconW(hInst, MAKEINTRESOURCEW(IDI_APPICON));
@@ -3549,6 +3588,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     if (g.fUi) DeleteObject(g.fUi);
     if (g.fSmall) DeleteObject(g.fSmall);
     if (g.fTiny) DeleteObject(g.fTiny);
+    if (g.pfUi) DeleteObject(g.pfUi);
+    if (g.pfSmall) DeleteObject(g.pfSmall);
+    if (g.pfTiny) DeleteObject(g.pfTiny);
     if (g.fWord) DeleteObject(g.fWord);
     logLine(L"=== exit ===");
     return (int)msg.wParam;
