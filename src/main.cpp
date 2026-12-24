@@ -462,6 +462,14 @@ static void removeSelected() {
 
 static void clearPlaylist() {
     if (g.pl.empty()) return;
+    // Bulk-destructive: one stray click would wipe the whole list forever.
+    // Confirm first, with "No" as the safe default and the count shown.
+    int n = (int)g.pl.size();
+    std::wstring msg = L"Clear the playlist? This deletes all " + std::to_wstring(n) +
+                       (n == 1 ? L" track." : L" tracks.");
+    if (MessageBoxW(g.hPlayer ? g.hPlayer : nullptr, msg.c_str(), L"MEQUAVAMP",
+                    MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES)
+        return;
     g.engine.stopPlayback();
     g.engine.cancelPrep();
     g.pl.clear();
