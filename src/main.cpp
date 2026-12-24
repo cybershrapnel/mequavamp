@@ -196,6 +196,68 @@ static void onSatelliteMoved(HWND hwnd) {
 }
 
 // ---------------------------------------------------------------------
+// skins: color themes (presets + user-customizable) applied to theme::
+// ---------------------------------------------------------------------
+enum SkinColor {
+    SC_BG, SC_PANEL, SC_PANEL2, SC_RED, SC_RED_HI, SC_RED_DIM, SC_EMBER,
+    SC_TEXT, SC_TEXT_DIM, SC_LED_BG, SC_LED_TXT, SC_SEL_BG, SC_FANG, SC_GUM,
+    SC_COUNT
+};
+static const wchar_t* skinColorLabel[SC_COUNT] = {
+    L"Background", L"Panel", L"Panel light", L"Accent", L"Accent bright",
+    L"Accent dim", L"Ember", L"Text", L"Text dim", L"LED bg", L"LED text",
+    L"Selection", L"Fang", L"Gum"
+};
+
+struct Skin {
+    std::wstring name;
+    COLORREF c[SC_COUNT];
+    std::wstring artPath;  // optional background art (empty = plain gradient)
+};
+
+static std::vector<Skin> g_presets;
+static std::vector<Skin> g_customSkins;
+static Skin g_skin;                 // skin currently applied
+static std::wstring g_pendingSkin;  // name from the ini, applied at startup
+
+static void buildPresetSkins() {
+    if (!g_presets.empty()) return;
+    struct Def { const wchar_t* name; COLORREF c[SC_COUNT]; };
+    const Def defs[] = {
+        { L"Blood Moon",    { RGB(10,5,7),RGB(22,9,12),RGB(32,13,16),RGB(158,18,26),RGB(232,58,52),RGB(84,14,18),RGB(255,122,60),RGB(238,224,218),RGB(150,128,124),RGB(16,3,5),RGB(255,64,48),RGB(74,10,14),RGB(240,235,230),RGB(122,4,10) } },
+        { L"Crimson Night", { RGB(8,4,12),RGB(20,8,24),RGB(30,12,36),RGB(150,20,60),RGB(240,70,90),RGB(80,12,40),RGB(255,110,120),RGB(235,220,230),RGB(145,120,140),RGB(14,2,16),RGB(255,80,100),RGB(70,12,45),RGB(240,235,240),RGB(120,6,40) } },
+        { L"Moonlight",     { RGB(6,8,14),RGB(14,18,28),RGB(22,28,42),RGB(70,110,180),RGB(140,180,240),RGB(40,60,100),RGB(180,210,255),RGB(220,228,240),RGB(120,135,160),RGB(4,6,12),RGB(150,190,255),RGB(35,55,95),RGB(235,240,248),RGB(60,90,150) } },
+        { L"Toxic",         { RGB(4,10,4),RGB(10,22,10),RGB(16,34,16),RGB(60,160,40),RGB(120,240,80),RGB(30,80,25),RGB(180,255,60),RGB(215,235,210),RGB(120,150,115),RGB(3,12,3),RGB(140,255,70),RGB(25,70,20),RGB(235,245,235),RGB(50,140,35) } },
+        { L"Amber",         { RGB(12,8,2),RGB(26,18,6),RGB(38,26,10),RGB(200,130,20),RGB(255,190,60),RGB(110,70,10),RGB(255,220,120),RGB(240,230,205),RGB(160,140,105),RGB(14,8,2),RGB(255,200,80),RGB(90,60,15),RGB(245,240,225),RGB(170,110,20) } },
+        { L"Minimal",       { RGB(12,12,14),RGB(24,24,28),RGB(36,36,42),RGB(120,120,130),RGB(200,200,210),RGB(70,70,78),RGB(230,230,235),RGB(225,225,230),RGB(140,140,148),RGB(8,8,10),RGB(210,210,220),RGB(55,55,62),RGB(240,240,242),RGB(100,100,110) } },
+        { L"Void",          { RGB(0,0,0),RGB(10,10,10),RGB(20,20,20),RGB(150,150,150),RGB(255,255,255),RGB(60,60,60),RGB(255,255,255),RGB(255,255,255),RGB(130,130,130),RGB(0,0,0),RGB(255,255,255),RGB(45,45,45),RGB(255,255,255),RGB(120,120,120) } },
+    };
+    for (auto& d : defs) {
+        Skin sk; sk.name = d.name;
+        for (int i = 0; i < SC_COUNT; i++) sk.c[i] = d.c[i];
+        g_presets.push_back(sk);
+    }
+}
+
+static void invalidateAllWindows() {
+    if (g.hPlayer) InvalidateRect(g.hPlayer, nullptr, FALSE);
+    if (g.hList) InvalidateRect(g.hList, nullptr, FALSE);
+    if (g.hViz) InvalidateRect(g.hViz, nullptr, FALSE);
+    if (g.hEq) InvalidateRect(g.hEq, nullptr, FALSE);
+    if (g.hArt) InvalidateRect(g.hArt, nullptr, FALSE);
+}
+
+static void applySkin(const Skin& sk) {
+    g_skin = sk;
+    theme::BG = sk.c[SC_BG];       theme::PANEL = sk.c[SC_PANEL];   theme::PANEL2 = sk.c[SC_PANEL2];
+    theme::RED = sk.c[SC_RED];     theme::RED_HI = sk.c[SC_RED_HI]; theme::RED_DIM = sk.c[SC_RED_DIM];
+    theme::EMBER = sk.c[SC_EMBER]; theme::TEXT = sk.c[SC_TEXT];     theme::TEXT_DIM = sk.c[SC_TEXT_DIM];
+    theme::LED_BG = sk.c[SC_LED_BG]; theme::LED_TXT = sk.c[SC_LED_TXT];
+    theme::SEL_BG = sk.c[SC_SEL_BG]; theme::FANG = sk.c[SC_FANG];   theme::GUM = sk.c[SC_GUM];
+    invalidateAllWindows();
+}
+
+// ---------------------------------------------------------------------
 // playlist logic
 // ---------------------------------------------------------------------
 static void setErrMsg(const std::wstring& m) {
@@ -659,6 +721,15 @@ static float iniGetF(const wchar_t* key, float def) {
     return b[0] ? (float)_wtof(b) : def;
 }
 
+static void iniSetStr(const wchar_t* key, const std::wstring& v) {
+    WritePrivateProfileStringW(L"Main", key, v.c_str(), g.iniPath.c_str());
+}
+static std::wstring iniGetStr(const wchar_t* key, const std::wstring& def) {
+    wchar_t b[512];
+    GetPrivateProfileStringW(L"Main", key, def.c_str(), b, 512, g.iniPath.c_str());
+    return std::wstring(b);
+}
+
 static void saveSettings() {
     iniSet(L"Volume", g.volume);
     iniSet(L"Shuffle", g.shuffle ? 1 : 0);
@@ -703,6 +774,7 @@ static void saveSettings() {
     iniSet(L"VizDock", g_dockViz);
     iniSet(L"EqDock", g_dockEq);
     iniSet(L"ArtDock", g_dockArt);
+    iniSetStr(L"Skin", g_skin.name);
 }
 
 static void loadSettings() {
@@ -755,6 +827,7 @@ static void loadSettings() {
     if (g_dockViz < 0 || g_dockViz > 4) g_dockViz = 0;
     if (g_dockEq < 0 || g_dockEq > 4) g_dockEq = 0;
     if (g_dockArt < 0 || g_dockArt > 4) g_dockArt = 0;
+    g_pendingSkin = iniGetStr(L"Skin", L"Blood Moon");
 }
 
 static void loadEqSettings() {
@@ -2706,6 +2779,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     applyGlobalKeys();
     g_msgTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     trayAdd();
+
+    buildPresetSkins();
+    {
+        const Skin* target = nullptr;
+        for (auto& p : g_presets) if (p.name == g_pendingSkin) { target = &p; break; }
+        applySkin(target ? *target : g_presets[0]);
+    }
 
     ShowWindow(g.hPlayer, SW_SHOW);
     if (g.listVisible && g.hList) ShowWindow(g.hList, SW_SHOW);

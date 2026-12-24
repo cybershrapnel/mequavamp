@@ -145,22 +145,22 @@ inline void fillR(HDC dc, const RECT& r, COLORREF c) { FillRect(dc, &r, brushFor
 
 // ---------- the house style: blood on the void ----------
 namespace theme {
-    constexpr COLORREF BG       = RGB(10, 5, 7);      // near-black, red undertone
-    constexpr COLORREF PANEL    = RGB(22, 9, 12);
-    constexpr COLORREF PANEL2   = RGB(32, 13, 16);
-    constexpr COLORREF RED      = RGB(158, 18, 26);
-    constexpr COLORREF RED_HI   = RGB(232, 58, 52);
-    constexpr COLORREF RED_DIM  = RGB(84, 14, 18);
-    constexpr COLORREF EMBER    = RGB(255, 122, 60);
-    constexpr COLORREF TEXT     = RGB(238, 224, 218);
-    constexpr COLORREF TEXT_DIM = RGB(150, 128, 124);
-    constexpr COLORREF LED_BG   = RGB(16, 3, 5);
-    constexpr COLORREF LED_TXT  = RGB(255, 64, 48);
-    constexpr COLORREF SEL_BG   = RGB(74, 10, 14);
-    constexpr COLORREF FANG     = RGB(240, 235, 230);
-    constexpr COLORREF WHITE    = RGB(255, 255, 255);
-    constexpr COLORREF BLACK    = RGB(0, 0, 0);
-    constexpr COLORREF GUM      = RGB(122, 4, 10);
+    inline COLORREF BG       = RGB(10, 5, 7);      // near-black, red undertone
+    inline COLORREF PANEL    = RGB(22, 9, 12);
+    inline COLORREF PANEL2   = RGB(32, 13, 16);
+    inline COLORREF RED      = RGB(158, 18, 26);
+    inline COLORREF RED_HI   = RGB(232, 58, 52);
+    inline COLORREF RED_DIM  = RGB(84, 14, 18);
+    inline COLORREF EMBER    = RGB(255, 122, 60);
+    inline COLORREF TEXT     = RGB(238, 224, 218);
+    inline COLORREF TEXT_DIM = RGB(150, 128, 124);
+    inline COLORREF LED_BG   = RGB(16, 3, 5);
+    inline COLORREF LED_TXT  = RGB(255, 64, 48);
+    inline COLORREF SEL_BG   = RGB(74, 10, 14);
+    inline COLORREF FANG     = RGB(240, 235, 230);
+    inline COLORREF WHITE    = RGB(255, 255, 255);
+    inline COLORREF BLACK    = RGB(0, 0, 0);
+    inline COLORREF GUM      = RGB(122, 4, 10);
 
     inline COLORREF mix(COLORREF a, COLORREF b, double t) {
         if (t < 0) t = 0;
