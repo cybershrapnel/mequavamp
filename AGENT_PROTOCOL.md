@@ -1,0 +1,146 @@
+# MEQUAVAMP Agent Protocol
+
+MEQUAVAMP can be driven by external programs — AI agents, scripts, hotkey
+daemons — through a simple **file-based JSON command protocol**. No network, no
+dependencies: drop a file, get a result file.
+
+## How it works
+
+```
+%APPDATA%\Mequavamp\agent\
+├── incoming\    <- you drop command files here   (<id>.json)
+├── outgoing\    <- the player writes results here (<id>.json)
+└── processed\   <- commands are archived here after running
+```
+
+1. Write a command file to `incoming\` with any unique name, e.g. `0007.json`:
+   ```json
+   {"cmd": "status"}
+   ```
+2. The player polls `incoming\` every **400 ms**, executes each command on its
+   UI thread (in name order), and:
+   - writes the JSON result to `outgoing\<same-name>.json`
+   - moves the command to `processed\<same-name>.json`
+3. Read `outgoing\<id>.json` for the result. Every result carries an `ok` flag:
+   ```json
+   {"ok": true,  "...": "..."}        // success
+   {"ok": false, "error": "..."}      // failure
+   ```
+
+You may also send a **JSON array** of commands in one file; the result is then
+`{"ok": true, "results": [ ...one result per command, in order... ]}`.
+
+## The CLI
+
+`agent_cli.py` wraps the whole cycle — write a command, wait for the result,
+print it — so you can drive the player from a shell:
+
+```
+python agent_cli.py status
+python agent_cli.py list tags=true
+python agent_cli.py play 0
+python agent_cli.py sort title
+python agent_cli.py dupes
+python agent_cli.py vol 50
+python agent_cli.py fixtag 0 title="New Title" artist="Someone"
+python agent_cli.py '{"cmd":"build","filter":{"artist_contains":"ado"}}'
+python agent_cli.py batch commands.json
+```
+
+**Shorthand:** the first token is the command name. A following bare token maps
+to that command's natural parameter (`sort`→`by`, `seek`→`seconds`,
+`volume`/`vol`→`level`, `play`/`remove`/`fixtag`→`index`). Any `key=value`
+token is passed through as a JSON key (numbers / `true` / `false` are coerced).
+For anything more complex, pass a full JSON object as one quoted argument.
+
+## Command reference
+
+### Playback & transport
+| Command | Params | Result fields |
+|---|---|---|
+| `play` | `index` (int) | `playing` (new index) |
+| `stop` | — | — |
+| `pause` | — | — |
+| `resume` / `unpause` | — | — |
+| `playpause` / `toggle` | — | — |
+| `next` | — | — |
+| `prev` / `previous` | — | — |
+| `volume` / `vol` | `level` (0–100) | `volume` |
+| `seek` | `seconds` (float, or `position`) | `position` |
+| `shuffle` | `on` (bool; omitted = toggle) | `shuffle` |
+| `repeat` | `mode` ("off"/"all"/"one") **or** `level` (0–2) | `repeat` |
+
+### Playlist
+| Command | Params | Result fields |
+|---|---|---|
+| `list` | `tags` (bool; add ID3 tags per track) | `tracks[]`, `count` |
+| `status` | — | see below |
+| `add` | `path` (str) or `paths` (array; folders are expanded) | `added`, `count` |
+| `remove` / `rm` / `del` / `delete` | `index` (int) | `count` |
+| `clear` | — | `cleared` (how many were removed) |
+| `sort` | `by`: "title"/"artist"/"album"/"name"/"filename"/"path"/"display" | `sorted`, `by` |
+| `build` | one rule, see below | `kept` |
+
+`status` returns: `playing`, `paused`, `hasTrack`, `cur`, `sel`, `count`,
+`position`, `duration`, `volume`, `shuffle`, `repeat`, `codec`, and (when a
+track is loaded) `path`, `display`.
+
+Each `list` track is `{index, playing, path, display, dur}` — plus `title`,
+`artist`, `album`, `track`, `year` when you pass `tags:true`.
+
+### `build` — build a playlist from the loaded one
+`build` keeps a subset of the current playlist. Give exactly one rule:
+
+```json
+{"cmd":"build","filter":{"artist_contains":"ado","title_contains":"live"}}
+{"cmd":"build","random":{"count":10}}
+{"cmd":"build","range":{"from":0,"to":5}}
+```
+
+- `filter` — any of `artist_contains`, `title_contains`, `album_contains`,
+  `path_contains` (case-insensitive substring; **all** given fields must match).
+- `random` — keep `count` randomly-chosen tracks.
+- `range` — keep indices `[from, to)`.
+
+### Library maintenance
+| Command | Params | Result fields |
+|---|---|---|
+| `dupes` / `duplicates` | — | `groups[]` (`{key, tracks[]}`), `redundant` |
+| `fixtag` / `tag` / `settags` | `index` **or** `path`; optional `title`,`artist`,`album`,`track`,`year` | `title`,`artist`,`album`,`track`,`year` |
+
+- `dupes` groups tracks sharing title+artist+album (falls back to path for
+  untagged tracks). `redundant` = total number of extra copies found.
+- `fixtag` rewrites a file's ID3v2.3 tags. **MP3 only.** Omitted fields keep
+  their current values, and embedded album art is preserved automatically.
+
+## Examples
+
+**Sort by artist, then list everything with tags** (one batched file):
+```json
+[
+  {"cmd":"sort","by":"artist"},
+  {"cmd":"list","tags":true}
+]
+```
+
+**Fix a track's tags:**
+```json
+{"cmd":"fixtag","path":"C:\\Music\\song.mp3","title":"Song","artist":"Artist","album":"Album","track":3,"year":2024}
+```
+
+**Build a random 10-track party subset:**
+```json
+{"cmd":"build","random":{"count":10}}
+```
+
+## Notes for agent authors
+
+- Commands run on the player's UI thread, one at a time, in filename order —
+  they are serialized and safe to batch.
+- A result appears within ~400 ms of the command being dropped, plus execution
+  time (`fixtag` and `list tags:true` re-read files from disk).
+- Use a unique command filename; the result is written under the same name.
+- If the player isn't running, commands simply wait in `incoming\` until it
+  starts.
+- `agent_cli.py` handles the write/wait/read cycle and removes the command on
+  timeout, so a stale file is never re-run by a later launch.
