@@ -4,7 +4,7 @@ setlocal
 set "PATH=C:\msys64\ucrt64\bin;%PATH%"
 cd /d "%~dp0"
 windres res\app.rc -O coff -o res\app_res.o || goto :fail
-g++ -std=gnu++17 -O2 -Wall -DUNICODE -D_UNICODE -municode -Iminimp3 src\main.cpp src\decoders.cpp src\engine.cpp src\tags.cpp src\eq.cpp res\app_res.o -o mequavamp.exe -mwindows -lgdi32 -luser32 -lcomdlg32 -lshell32 -lole32 -lxaudio2_9
+g++ -std=gnu++17 -O2 -Wall -DUNICODE -D_UNICODE -municode -Iminimp3 src\main.cpp src\decoders.cpp src\engine.cpp src\tags.cpp src\eq.cpp src\art.cpp res\app_res.o -o mequavamp.exe -mwindows -lgdi32 -luser32 -lcomdlg32 -lshell32 -lole32 -lxaudio2_9 -lgdiplus
 if errorlevel 1 goto :fail
 echo BUILD OK: mequavamp.exe
 exit /b 0

@@ -5,6 +5,7 @@
 #include "decoders.h"
 #include "tags.h"
 #include "fft.h"
+#include "art.h"
 #include <windowsx.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -26,15 +27,16 @@ constexpr int PW = 275, PH = 110;
 constexpr int VIZ_CW = 275, VIZ_CH = 64;
 constexpr int ROW_H = 16, LIST_BTN_H = 22;
 constexpr int EQW = 216, EQH = 180;
+constexpr int ARTW = 170, ATH = 188;
 constexpr int EQ_SLIDERS = 10;
 constexpr int EQ_X0 = 8, EQ_PITCH = 20, EQ_SW = 14;
 constexpr int EQ_SY0 = 40, EQ_SH = 120;
 
-enum Widget { W_NONE = 0, W_PREV, W_PLAY, W_PAUSE, W_STOP, W_NEXT, W_SHUF, W_REP, W_EQ, W_PL, W_VZ };
+enum Widget { W_NONE = 0, W_PREV, W_PLAY, W_PAUSE, W_STOP, W_NEXT, W_SHUF, W_REP, W_EQ, W_PL, W_VZ, W_AA };
 
 enum {
     ID_PLAYPAUSE = 1001, ID_STOP, ID_PREV, ID_NEXT, ID_ADDF, ID_ADDD,
-    ID_SHUFC, ID_REPC, ID_VIZM, ID_LSTM, ID_EQM, ID_GHK, ID_EXIT,
+    ID_SHUFC, ID_REPC, ID_VIZM, ID_LSTM, ID_EQM, ID_ARTM, ID_GHK, ID_EXIT,
     ID_LADD, ID_LDIR, ID_LDEL, ID_LCLR, ID_LSAVE, ID_LLOAD
 };
 
@@ -51,18 +53,18 @@ struct AppState {
     std::vector<int> order;
     int orderPos = -1;
     int volume = 70;
-    bool vizVisible = false, listVisible = false, eqVisible = false;
+    bool vizVisible = false, listVisible = false, eqVisible = false, artVisible = false;
     bool globalKeys = true;
     bool noAudio = false;
     std::wstring errMsg;
     DWORD errUntil = 0;
-    HWND hPlayer = nullptr, hList = nullptr, hViz = nullptr, hEq = nullptr;
+    HWND hPlayer = nullptr, hList = nullptr, hViz = nullptr, hEq = nullptr, hArt = nullptr;
     HFONT fLed = nullptr, fUi = nullptr, fSmall = nullptr, fWord = nullptr, fTiny = nullptr;
     std::wstring iniPath, plPath;
     bool exiting = false;
     // startup geometry
     int startX = 0, startY = 0, listX = 0, listY = 0, listW = 300, listH = 300;
-    int vizX = 0, vizY = 0, eqX = 0, eqY = 0;
+    int vizX = 0, vizY = 0, eqX = 0, eqY = 0, artX = 0, artY = 0;
 };
 static AppState g;
 
@@ -71,6 +73,7 @@ static bool g_dragSeek = false, g_dragVol = false;
 static double g_dragFrac = 0;
 static int g_marq = 0;
 static int g_seekHoverX = -1; // seek-bar hover preview (-1 = none)
+static ArtImage g_art;        // current track's embedded cover art
 // playlist drag-reorder state
 static int g_dragRow = -1;
 static bool g_dragging = false;
@@ -101,6 +104,8 @@ static void cycleRepeat();
 static void toggleList();
 static void toggleViz();
 static void toggleEq();
+static void toggleArt();
+static void loadArtForCurrent();
 static void saveSettings();
 static void setErrMsg(const std::wstring& m);
 static void applyGlobalKeys();
@@ -195,6 +200,7 @@ static void syncGaplessUi(int newIndex) {
         InvalidateRect(g.hList, nullptr, FALSE);
     }
     prepFollowing(newIndex);
+    loadArtForCurrent();
     InvalidateRect(g.hPlayer, nullptr, FALSE);
 }
 
@@ -211,6 +217,8 @@ static void playIndex(int i) {
 static void stopAll() {
     g.engine.stopPlayback();
     g.engine.cancelPrep();
+    g_art.clear();
+    if (g.hArt) InvalidateRect(g.hArt, nullptr, FALSE);
     setCaptionForTrack();
     InvalidateRect(g.hPlayer, nullptr, FALSE);
     if (g.listVisible && g.hList) InvalidateRect(g.hList, nullptr, FALSE);
@@ -326,6 +334,26 @@ static void toggleEq() {
     InvalidateRect(g.hPlayer, nullptr, FALSE);
 }
 
+static void toggleArt() {
+    g.artVisible = !g.artVisible;
+    if (g.hArt) ShowWindow(g.hArt, g.artVisible ? SW_SHOW : SW_HIDE);
+    saveSettings();
+    InvalidateRect(g.hPlayer, nullptr, FALSE);
+}
+
+static void loadArtForCurrent() {
+    g_art.clear();
+    if (g.cur >= 0 && g.cur < (int)g.pl.size()) {
+        MediaTags t;
+        if (readMediaTags(g.pl[g.cur].path, t) && !t.art.empty()) {
+            bool ok = g_art.loadFromMemory(t.art);
+            logLine(std::wstring(L"album art: ") + (ok ? L"loaded " : L"decode FAILED ")
+                    + std::to_wstring(t.art.size()) + L" bytes (" + t.artMime + L")");
+        }
+    }
+    if (g.hArt) InvalidateRect(g.hArt, nullptr, FALSE);
+}
+
 static void plSave() {
     std::string out;
     for (auto& e : g.pl) { out += wtou8(e.path); out += "\n"; }
@@ -362,6 +390,7 @@ static void plLoadFrom(const std::wstring& path) {
     rebuildOrder();
     setCaptionForTrack();
     updateListCaption();
+    loadArtForCurrent();
     if (g.hList) InvalidateRect(g.hList, nullptr, FALSE);
     if (g.hPlayer) InvalidateRect(g.hPlayer, nullptr, FALSE);
 }
@@ -529,6 +558,7 @@ static void saveSettings() {
     iniSet(L"ListVisible", g.listVisible ? 1 : 0);
     iniSet(L"VizVisible", g.vizVisible ? 1 : 0);
     iniSet(L"EqVisible", g.eqVisible ? 1 : 0);
+    iniSet(L"ArtVisible", g.artVisible ? 1 : 0);
     iniSet(L"GlobalKeys", g.globalKeys ? 1 : 0);
     iniSetF(L"EqOn", g.engine.eq().enabled() ? 1.0f : 0.0f);
     for (int i = 0; i < EQ_SLIDERS; i++)
@@ -556,6 +586,11 @@ static void saveSettings() {
         iniSet(L"EQX", r.left);
         iniSet(L"EQY", r.top);
     }
+    if (g.hArt && g.artVisible && IsWindow(g.hArt)) {
+        GetWindowRect(g.hArt, &r);
+        iniSet(L"AX", r.left);
+        iniSet(L"AY", r.top);
+    }
 }
 
 static void loadSettings() {
@@ -570,6 +605,8 @@ static void loadSettings() {
     g.vizY = g.startY - 92;
     g.eqX = g.startX + PW + 12;
     g.eqY = g.startY;
+    g.artX = g.eqX + EQW + 12;
+    g.artY = g.startY;
 
     g.volume = iniGet(L"Volume", 70);
     if (g.volume < 0) g.volume = 0;
@@ -580,6 +617,7 @@ static void loadSettings() {
     g.listVisible = iniGet(L"ListVisible", 0) != 0;
     g.vizVisible = iniGet(L"VizVisible", 0) != 0;
     g.eqVisible = iniGet(L"EqVisible", 0) != 0;
+    g.artVisible = iniGet(L"ArtVisible", 0) != 0;
     g.globalKeys = iniGet(L"GlobalKeys", 1) != 0;
 
     int px = iniGet(L"PX", INT_MIN), py = iniGet(L"PY", INT_MIN);
@@ -595,6 +633,8 @@ static void loadSettings() {
     if (vx != INT_MIN && vy != INT_MIN) { g.vizX = vx; g.vizY = vy; }
     int ex = iniGet(L"EQX", INT_MIN), ey = iniGet(L"EQY", INT_MIN);
     if (ex != INT_MIN && ey != INT_MIN) { g.eqX = ex; g.eqY = ey; }
+    int ax = iniGet(L"AX", INT_MIN), ay = iniGet(L"AY", INT_MIN);
+    if (ax != INT_MIN && ay != INT_MIN) { g.artX = ax; g.artY = ay; }
 }
 
 static void loadEqSettings() {
@@ -625,7 +665,7 @@ static void applyGlobalKeys() {
 // ---------------------------------------------------------------------
 struct Layout {
     RECT title;
-    RECT bEq, bPl, bVz;
+    RECT bAa, bEq, bPl, bVz;
     RECT track;
     RECT bPrev, bPlay, bPause, bStop, bNext;
     RECT bShuf, bRep;
@@ -643,6 +683,7 @@ static Layout computeLayout() {
     L.bVz = { PW - 4 - bw, by, PW - 4, by + bh };
     L.bPl = { L.bVz.left - gap - bw, by, L.bVz.left - gap, by + bh };
     L.bEq = { L.bPl.left - gap - bw, by, L.bPl.left - gap, by + bh };
+    L.bAa = { L.bEq.left - gap - bw, by, L.bEq.left - gap, by + bh };
     L.track = { 4, 17, PW - 4, 31 };
     L.bPrev = { 4, 33, 22, 49 };
     L.bPlay = { 24, 33, 42, 49 };
@@ -668,6 +709,7 @@ static Widget hitWidget(POINT pt) {
     if (PtInRect(&L.bNext, pt)) return W_NEXT;
     if (PtInRect(&L.bShuf, pt)) return W_SHUF;
     if (PtInRect(&L.bRep, pt)) return W_REP;
+    if (PtInRect(&L.bAa, pt)) return W_AA;
     if (PtInRect(&L.bEq, pt)) return W_EQ;
     if (PtInRect(&L.bPl, pt)) return W_PL;
     if (PtInRect(&L.bVz, pt)) return W_VZ;
@@ -689,6 +731,7 @@ static void doWidget(int w) {
     case W_EQ: toggleEq(); break;
     case W_PL: toggleList(); break;
     case W_VZ: toggleViz(); break;
+    case W_AA: toggleArt(); break;
     default: break;
     }
 }
@@ -926,6 +969,7 @@ static void drawPlayer(HDC target) {
     RECT tt = L.title;
     tt.left = 4;
     DrawTextW(dc, L"MEQUAVAMP", -1, &tt, DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+    drawTitleBtn(dc, L.bAa, L"ART", g_hover == W_AA, g_press == W_AA, g.artVisible);
     drawTitleBtn(dc, L.bEq, L"EQ", g_hover == W_EQ, g_press == W_EQ, g.eqVisible);
     drawTitleBtn(dc, L.bPl, L"PL", g_hover == W_PL, g_press == W_PL, g.listVisible);
     drawTitleBtn(dc, L.bVz, L"VZ", g_hover == W_VZ, g_press == W_VZ, g.vizVisible);
@@ -1116,7 +1160,8 @@ static LRESULT CALLBACK PlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         ScreenToClient(hwnd, &pt);
         Layout L = computeLayout();
-        if (PtInRect(&L.bEq, pt) || PtInRect(&L.bPl, pt) || PtInRect(&L.bVz, pt))
+        if (PtInRect(&L.bAa, pt) || PtInRect(&L.bEq, pt) ||
+            PtInRect(&L.bPl, pt) || PtInRect(&L.bVz, pt))
             return HTCLIENT;
         if (pt.y < 15) return HTCAPTION; // system-drag the skinned title bar
         return DefWindowProcW(hwnd, msg, wp, lp);
@@ -1242,6 +1287,7 @@ static LRESULT CALLBACK PlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g.repeat == 2 ? L"Repeat One" : g.repeat == 1 ? L"Repeat All" : L"Repeat Off");
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(m, MF_STRING, ID_EQM, L"&Equalizer");
+        AppendMenuW(m, MF_STRING, ID_ARTM, L"Album &Art");
         AppendMenuW(m, MF_STRING, ID_VIZM, L"Visualizer");
         AppendMenuW(m, MF_STRING, ID_LSTM, L"Playlist");
         AppendMenuW(m, MF_STRING, ID_GHK, L"Global hotkeys");
@@ -2193,6 +2239,93 @@ static LRESULT CALLBACK EqProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 // ---------------------------------------------------------------------
+// album art window
+// ---------------------------------------------------------------------
+static void drawArt(HDC target) {
+    RECT cr;
+    GetClientRect(g.hArt, &cr);
+    int cw = cr.right, chh = cr.bottom;
+    if (cw <= 0 || chh <= 0) return;
+    HDC mem = CreateCompatibleDC(target);
+    HBITMAP bmp = CreateCompatibleBitmap(target, cw, chh);
+    HBITMAP oldBmp = (HBITMAP)SelectObject(mem, bmp);
+    HDC dc = mem;
+    SetBkMode(dc, TRANSPARENT);
+
+    fillGrad(dc, cr, theme::mix(theme::BG, RGB(30, 8, 10), 0.35), theme::BG);
+
+    // title strip (drag handle)
+    RECT title = { 0, 0, cw, 14 };
+    fillGrad(dc, title, theme::mix(theme::PANEL2, RGB(255, 255, 255), 0.06), theme::PANEL);
+    RECT thi = { 0, 0, cw, 1 };
+    fillR(dc, thi, theme::mix(theme::PANEL2, RGB(255, 255, 255), 0.14));
+    RECT tline = { 0, 14, cw, 15 };
+    fillR(dc, tline, theme::RED_DIM);
+    SelectObject(dc, g.fSmall);
+    SetTextColor(dc, theme::RED_HI);
+    RECT tt = title;
+    tt.left = 4;
+    DrawTextW(dc, L"ALBUM ART", -1, &tt, DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+
+    // art well
+    RECT artArea = { 4, 18, cw - 4, chh - 4 };
+    fillR(dc, artArea, theme::LED_BG);
+    if (g_art.valid()) {
+        g_art.drawFit(dc, artArea.left + 1, artArea.top + 1,
+                      artArea.right - artArea.left - 2, artArea.bottom - artArea.top - 2);
+    } else {
+        int acx = (artArea.left + artArea.right) / 2;
+        int acy = (artArea.top + artArea.bottom) / 2;
+        drawFangs(dc, acx - 13, acy - 22);
+        SelectObject(dc, g.fSmall);
+        SetTextColor(dc, theme::TEXT_DIM);
+        RECT hint = { artArea.left, acy + 2, artArea.right, acy + 16 };
+        DrawTextW(dc, L"no cover art", -1, &hint,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
+    FrameRect(dc, &artArea, brushFor(theme::PANEL2));
+
+    FrameRect(dc, &cr, brushFor(theme::RED_DIM));
+    BitBlt(target, 0, 0, cw, chh, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+}
+
+static LRESULT CALLBACK ArtProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_NCHITTEST: {
+        POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        ScreenToClient(hwnd, &pt);
+        if (pt.y < 14) return HTCAPTION; // drag by the title strip
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    case WM_NCLBUTTONDBLCLK:
+        if (wp == HTCAPTION) { ShowWindow(hwnd, SW_MINIMIZE); return 0; }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        drawArt(dc);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_EXITSIZEMOVE:
+        saveSettings();
+        return 0;
+    case WM_CLOSE:
+        ShowWindow(hwnd, SW_HIDE);
+        g.artVisible = false;
+        saveSettings();
+        if (g.hPlayer) InvalidateRect(g.hPlayer, nullptr, FALSE);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// ---------------------------------------------------------------------
 // fonts & entry point
 // ---------------------------------------------------------------------
 static HFONT makeFont(int height, const wchar_t* face, int weight, bool italic) {
@@ -2220,6 +2353,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     g.fWord = makeFont(-16, L"Georgia", FW_BOLD, true);
 
     loadSettings();
+    artGdiplusStartup();
 
     HICON hIcon = LoadIconW(hInst, MAKEINTRESOURCEW(IDI_APPICON));
 
@@ -2242,6 +2376,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     RegisterClassExW(&wc);
     wc.lpfnWndProc = EqProc;
     wc.lpszClassName = L"MqvEq";
+    RegisterClassExW(&wc);
+    wc.lpfnWndProc = ArtProc;
+    wc.lpszClassName = L"MqvArt";
     RegisterClassExW(&wc);
 
     g.hPlayer = CreateWindowExW(0, L"MqvPlayer", L"MEQUAVAMP",
@@ -2269,6 +2406,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
         WS_POPUP | WS_MINIMIZEBOX,
         g.eqX, g.eqY, EQW, EQH, nullptr, nullptr, hInst, nullptr);
 
+    g.hArt = CreateWindowExW(0, L"MqvArt", L"MEQUAVAMP Album Art",
+        WS_POPUP | WS_MINIMIZEBOX,
+        g.artX, g.artY, ARTW, ATH, nullptr, nullptr, hInst, nullptr);
+
     plLoadFrom(g.plPath);
     updateListCaption();
     applyGlobalKeys();
@@ -2277,6 +2418,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     if (g.listVisible && g.hList) ShowWindow(g.hList, SW_SHOW);
     if (g.vizVisible && g.hViz) ShowWindow(g.hViz, SW_SHOW);
     if (g.eqVisible && g.hEq) ShowWindow(g.hEq, SW_SHOW);
+    if (g.artVisible && g.hArt) ShowWindow(g.hArt, SW_SHOW);
     UpdateWindow(g.hPlayer);
 
     logLine(L"=== MEQUAVAMP 2.0 start ===");
@@ -2289,6 +2431,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
 
     saveSettings();
     g.engine.shutdown();
+    g_art.clear();
+    artGdiplusShutdown();
     applyGlobalKeys(); // unregister
     if (g.fLed) DeleteObject(g.fLed);
     if (g.fUi) DeleteObject(g.fUi);

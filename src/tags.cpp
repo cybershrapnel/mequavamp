@@ -51,6 +51,47 @@ static bool validFrameId(const char* id, int len) {
     return true;
 }
 
+// Extract embedded cover art from an APIC (v2.3/2.4) or PIC (v2.2) frame
+// payload. GDI+ sniffs the actual image format, so the MIME is informational.
+static void extractImage(const std::vector<uint8_t>& p, int ver, MediaTags& t) {
+    if (p.size() < 6) return;
+    size_t i = 0;
+    const int enc = p[i++];                 // text encoding
+    std::string mime;
+    if (ver == 2) {
+        if (i + 4 > p.size()) return;
+        char fmt[4] = {0};
+        memcpy(fmt, &p[i], 3);              // 3-byte format code, e.g. "PNG"
+        i += 3;
+        mime = "image/";
+        for (int k = 0; k < 3 && fmt[k]; k++)
+            mime += (char)tolower((unsigned char)fmt[k]);
+        i++;                                // picture type
+    } else {
+        size_t z = i;
+        while (z < p.size() && p[z] != 0) z++;
+        if (z >= p.size()) return;
+        mime.assign((const char*)&p[i], z - i);
+        i = z + 1;
+        i++;                                // picture type
+    }
+    // description: null-terminated in the frame's text encoding
+    if (enc == 1 || enc == 2) {             // UTF-16
+        while (i + 1 < p.size()) {
+            if (p[i] == 0 && p[i + 1] == 0) { i += 2; break; }
+            i += 2;
+        }
+        if (i > p.size()) i = p.size();
+    } else {
+        while (i < p.size() && p[i] != 0) i++;
+        if (i < p.size()) i++;
+    }
+    if (i < p.size() && p.size() - i > 16) { // the rest is the picture
+        t.art.assign(p.begin() + (long)i, p.end());
+        t.artMime = u8tow(mime.c_str());
+    }
+}
+
 static bool readId3v2(HANDLE h, uint64_t fileSize, MediaTags& t) {
     if (fileSize < 10) return false;
     uint8_t head[10];
@@ -91,6 +132,14 @@ static bool readId3v2(HANDLE h, uint64_t fileSize, MediaTags& t) {
         else fsz = be32(frameHead + 4);
         int headLen = (ver == 2) ? 6 : 10;
         if (fsz == 0 || fsz > 16 * 1024 * 1024) break;
+
+        bool wantArt = (ver == 2 && !strcmp(id, "PIC")) ||
+                       (ver != 2 && !strcmp(id, "APIC"));
+        if (wantArt && fsz > 1 && t.art.empty()) {
+            std::vector<uint8_t> payload(fsz);
+            if (ReadFile(h, payload.data(), fsz, &got, nullptr) && got == fsz)
+                extractImage(payload, ver, t);
+        }
 
         bool want = (ver == 2)
             ? (!strcmp(id, "TP1") || !strcmp(id, "TI2") || !strcmp(id, "TAL"))
