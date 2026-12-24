@@ -33,12 +33,12 @@ constexpr int EQ_SLIDERS = 10;
 constexpr int EQ_X0 = 8, EQ_PITCH = 20, EQ_SW = 14;
 constexpr int EQ_SY0 = 40, EQ_SH = 120;
 
-enum Widget { W_NONE = 0, W_PREV, W_PLAY, W_PAUSE, W_STOP, W_NEXT, W_SHUF, W_REP, W_EQ, W_PL, W_VZ, W_AA };
+enum Widget { W_NONE = 0, W_PREV, W_PLAY, W_PAUSE, W_STOP, W_NEXT, W_SHUF, W_REP, W_EQ, W_PL, W_VZ, W_AA, W_SKIN };
 
 enum {
     ID_PLAYPAUSE = 1001, ID_STOP, ID_PREV, ID_NEXT, ID_ADDF, ID_ADDD,
     ID_SHUFC, ID_REPC, ID_VIZM, ID_LSTM, ID_EQM, ID_ARTM, ID_GHK, ID_EXIT,
-    ID_LADD, ID_LDIR, ID_LDEL, ID_LCLR, ID_LSAVE, ID_LLOAD
+    ID_LADD, ID_LDIR, ID_LDEL, ID_LCLR, ID_LSAVE, ID_LLOAD, ID_SKNM
 };
 
 enum { HK_NEXT = 2001, HK_PREV, HK_PLAY, HK_STOP };
@@ -55,18 +55,18 @@ struct AppState {
     std::vector<int> order;
     int orderPos = -1;
     int volume = 70;
-    bool vizVisible = false, listVisible = false, eqVisible = false, artVisible = false;
+    bool vizVisible = false, listVisible = false, eqVisible = false, artVisible = false, skinsVisible = false;
     bool globalKeys = true;
     bool noAudio = false;
     std::wstring errMsg;
     DWORD errUntil = 0;
-    HWND hPlayer = nullptr, hList = nullptr, hViz = nullptr, hEq = nullptr, hArt = nullptr;
+    HWND hPlayer = nullptr, hList = nullptr, hViz = nullptr, hEq = nullptr, hArt = nullptr, hSkins = nullptr;
     HFONT fLed = nullptr, fUi = nullptr, fSmall = nullptr, fWord = nullptr, fTiny = nullptr;
     std::wstring iniPath, plPath;
     bool exiting = false;
     // startup geometry
     int startX = 0, startY = 0, listX = 0, listY = 0, listW = 300, listH = 300;
-    int vizX = 0, vizY = 0, eqX = 0, eqY = 0, artX = 0, artY = 0;
+    int vizX = 0, vizY = 0, eqX = 0, eqY = 0, artX = 0, artY = 0, skinX = 0, skinY = 0;
 };
 static AppState g;
 
@@ -110,6 +110,7 @@ static void toggleList();
 static void toggleViz();
 static void toggleEq();
 static void toggleArt();
+static void toggleSkins();
 static void loadArtForCurrent();
 static void saveSettings();
 static void setErrMsg(const std::wstring& m);
@@ -123,13 +124,14 @@ static void ensureDur(int idx);
 // docking: satellite windows snap to the player's edges and follow it
 // ---------------------------------------------------------------------
 // dock side: 0 = free, 1 = left, 2 = right, 3 = top, 4 = bottom (vs player)
-static int g_dockList = 0, g_dockViz = 0, g_dockEq = 0, g_dockArt = 0;
+static int g_dockList = 0, g_dockViz = 0, g_dockEq = 0, g_dockArt = 0, g_dockSkins = 0;
 
 static int* dockSlotFor(HWND hwnd) {
     if (hwnd == g.hList) return &g_dockList;
     if (hwnd == g.hViz)  return &g_dockViz;
     if (hwnd == g.hEq)   return &g_dockEq;
     if (hwnd == g.hArt)  return &g_dockArt;
+    if (hwnd == g.hSkins) return &g_dockSkins;
     return nullptr;
 }
 
@@ -172,6 +174,7 @@ static void dockFollowRect(const RECT& m) {
     if (g.hViz  && g_dockViz  && g.vizVisible)  dockReposition(g.hViz,  g_dockViz,  m);
     if (g.hEq   && g_dockEq   && g.eqVisible)   dockReposition(g.hEq,   g_dockEq,   m);
     if (g.hArt  && g_dockArt  && g.artVisible)  dockReposition(g.hArt,  g_dockArt,  m);
+    if (g.hSkins && g_dockSkins && g.skinsVisible) dockReposition(g.hSkins, g_dockSkins, m);
 }
 
 static void dockFollowAll() {
@@ -245,6 +248,7 @@ static void invalidateAllWindows() {
     if (g.hViz) InvalidateRect(g.hViz, nullptr, FALSE);
     if (g.hEq) InvalidateRect(g.hEq, nullptr, FALSE);
     if (g.hArt) InvalidateRect(g.hArt, nullptr, FALSE);
+    if (g.hSkins) InvalidateRect(g.hSkins, nullptr, FALSE);
 }
 
 static void applySkin(const Skin& sk) {
@@ -738,6 +742,7 @@ static void saveSettings() {
     iniSet(L"VizVisible", g.vizVisible ? 1 : 0);
     iniSet(L"EqVisible", g.eqVisible ? 1 : 0);
     iniSet(L"ArtVisible", g.artVisible ? 1 : 0);
+    iniSet(L"SkinsVisible", g.skinsVisible ? 1 : 0);
     iniSet(L"GlobalKeys", g.globalKeys ? 1 : 0);
     iniSetF(L"EqOn", g.engine.eq().enabled() ? 1.0f : 0.0f);
     for (int i = 0; i < EQ_SLIDERS; i++)
@@ -770,10 +775,16 @@ static void saveSettings() {
         iniSet(L"AX", r.left);
         iniSet(L"AY", r.top);
     }
+    if (g.hSkins && g.skinsVisible && IsWindow(g.hSkins)) {
+        GetWindowRect(g.hSkins, &r);
+        iniSet(L"SkinX", r.left);
+        iniSet(L"SkinY", r.top);
+    }
     iniSet(L"ListDock", g_dockList);
     iniSet(L"VizDock", g_dockViz);
     iniSet(L"EqDock", g_dockEq);
     iniSet(L"ArtDock", g_dockArt);
+    iniSet(L"SkinsDock", g_dockSkins);
     iniSetStr(L"Skin", g_skin.name);
 }
 
@@ -791,6 +802,8 @@ static void loadSettings() {
     g.eqY = g.startY;
     g.artX = g.eqX + EQW + 12;
     g.artY = g.startY;
+    g.skinX = g.startX - 320;
+    g.skinY = 160;
 
     g.volume = iniGet(L"Volume", 70);
     if (g.volume < 0) g.volume = 0;
@@ -802,6 +815,7 @@ static void loadSettings() {
     g.vizVisible = iniGet(L"VizVisible", 0) != 0;
     g.eqVisible = iniGet(L"EqVisible", 0) != 0;
     g.artVisible = iniGet(L"ArtVisible", 0) != 0;
+    g.skinsVisible = iniGet(L"SkinsVisible", 0) != 0;
     g.globalKeys = iniGet(L"GlobalKeys", 1) != 0;
 
     int px = iniGet(L"PX", INT_MIN), py = iniGet(L"PY", INT_MIN);
@@ -819,14 +833,18 @@ static void loadSettings() {
     if (ex != INT_MIN && ey != INT_MIN) { g.eqX = ex; g.eqY = ey; }
     int ax = iniGet(L"AX", INT_MIN), ay = iniGet(L"AY", INT_MIN);
     if (ax != INT_MIN && ay != INT_MIN) { g.artX = ax; g.artY = ay; }
+    int snx = iniGet(L"SkinX", INT_MIN), sny = iniGet(L"SkinY", INT_MIN);
+    if (snx != INT_MIN && sny != INT_MIN) { g.skinX = snx; g.skinY = sny; }
     g_dockList = iniGet(L"ListDock", 0);
     g_dockViz = iniGet(L"VizDock", 0);
     g_dockEq = iniGet(L"EqDock", 0);
     g_dockArt = iniGet(L"ArtDock", 0);
+    g_dockSkins = iniGet(L"SkinsDock", 0);
     if (g_dockList < 0 || g_dockList > 4) g_dockList = 0;
     if (g_dockViz < 0 || g_dockViz > 4) g_dockViz = 0;
     if (g_dockEq < 0 || g_dockEq > 4) g_dockEq = 0;
     if (g_dockArt < 0 || g_dockArt > 4) g_dockArt = 0;
+    if (g_dockSkins < 0 || g_dockSkins > 4) g_dockSkins = 0;
     g_pendingSkin = iniGetStr(L"Skin", L"Blood Moon");
 }
 
@@ -858,7 +876,7 @@ static void applyGlobalKeys() {
 // ---------------------------------------------------------------------
 struct Layout {
     RECT title;
-    RECT bAa, bEq, bPl, bVz;
+    RECT bAa, bEq, bPl, bVz, bSkn;
     RECT track;
     RECT bPrev, bPlay, bPause, bStop, bNext;
     RECT bShuf, bRep;
@@ -877,6 +895,7 @@ static Layout computeLayout() {
     L.bPl = { L.bVz.left - gap - bw, by, L.bVz.left - gap, by + bh };
     L.bEq = { L.bPl.left - gap - bw, by, L.bPl.left - gap, by + bh };
     L.bAa = { L.bEq.left - gap - bw, by, L.bEq.left - gap, by + bh };
+    L.bSkn = { L.bAa.left - gap - bw, by, L.bAa.left - gap, by + bh };
     L.track = { 4, 17, PW - 4, 31 };
     L.bPrev = { 4, 33, 22, 49 };
     L.bPlay = { 24, 33, 42, 49 };
@@ -906,6 +925,7 @@ static Widget hitWidget(POINT pt) {
     if (PtInRect(&L.bEq, pt)) return W_EQ;
     if (PtInRect(&L.bPl, pt)) return W_PL;
     if (PtInRect(&L.bVz, pt)) return W_VZ;
+    if (PtInRect(&L.bSkn, pt)) return W_SKIN;
     return W_NONE;
 }
 
@@ -925,6 +945,7 @@ static void doWidget(int w) {
     case W_PL: toggleList(); break;
     case W_VZ: toggleViz(); break;
     case W_AA: toggleArt(); break;
+    case W_SKIN: toggleSkins(); break;
     default: break;
     }
 }
@@ -1166,6 +1187,7 @@ static void drawPlayer(HDC target) {
     drawTitleBtn(dc, L.bEq, L"EQ", g_hover == W_EQ, g_press == W_EQ, g.eqVisible);
     drawTitleBtn(dc, L.bPl, L"PL", g_hover == W_PL, g_press == W_PL, g.listVisible);
     drawTitleBtn(dc, L.bVz, L"VZ", g_hover == W_VZ, g_press == W_VZ, g.vizVisible);
+    drawTitleBtn(dc, L.bSkn, L"SKN", g_hover == W_SKIN, g_press == W_SKIN, g.skinsVisible);
 
     // ---- track row (marquee) with top inner shadow ----
     RECT shadow = { 0, 16, cw, 17 };
@@ -1355,6 +1377,8 @@ static void playerMenuCmd(int cmd) {
     case ID_VIZM: toggleViz(); break;
     case ID_LSTM: toggleList(); break;
     case ID_EQM: toggleEq(); break;
+    case ID_ARTM: toggleArt(); break;
+    case ID_SKNM: toggleSkins(); break;
     case ID_GHK:
         g.globalKeys = !g.globalKeys;
         applyGlobalKeys();
@@ -1439,7 +1463,7 @@ static LRESULT CALLBACK PlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         ScreenToClient(hwnd, &pt);
         Layout L = computeLayout();
         if (PtInRect(&L.bAa, pt) || PtInRect(&L.bEq, pt) ||
-            PtInRect(&L.bPl, pt) || PtInRect(&L.bVz, pt))
+            PtInRect(&L.bPl, pt) || PtInRect(&L.bVz, pt) || PtInRect(&L.bSkn, pt))
             return HTCLIENT;
         if (pt.y < 15) return HTCAPTION; // system-drag the skinned title bar
         return DefWindowProcW(hwnd, msg, wp, lp);
@@ -1582,6 +1606,7 @@ static LRESULT CALLBACK PlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         AppendMenuW(m, MF_STRING, ID_ARTM, L"Album &Art");
         AppendMenuW(m, MF_STRING, ID_VIZM, L"Visualizer");
         AppendMenuW(m, MF_STRING, ID_LSTM, L"Playlist");
+        AppendMenuW(m, MF_STRING, ID_SKNM, L"&Skins...");
         AppendMenuW(m, MF_STRING, ID_GHK, L"Global hotkeys");
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(m, MF_STRING, ID_EXIT, L"E&xit");
@@ -1590,6 +1615,7 @@ static LRESULT CALLBACK PlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         CheckMenuItem(m, ID_VIZM, MF_BYCOMMAND | (g.vizVisible ? MF_CHECKED : MF_UNCHECKED));
         CheckMenuItem(m, ID_LSTM, MF_BYCOMMAND | (g.listVisible ? MF_CHECKED : MF_UNCHECKED));
         CheckMenuItem(m, ID_EQM, MF_BYCOMMAND | (g.eqVisible ? MF_CHECKED : MF_UNCHECKED));
+        CheckMenuItem(m, ID_SKNM, MF_BYCOMMAND | (g.skinsVisible ? MF_CHECKED : MF_UNCHECKED));
         CheckMenuItem(m, ID_GHK, MF_BYCOMMAND | (g.globalKeys ? MF_CHECKED : MF_UNCHECKED));
         int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, nullptr);
         DestroyMenu(m);
@@ -2680,6 +2706,297 @@ static LRESULT CALLBACK ArtProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 // ---------------------------------------------------------------------
+// skin editor window: pick a preset, tweak individual colors live,
+// save your own as a custom skin
+// ---------------------------------------------------------------------
+static const int SKNW = 300, SKNH = 432;
+static const int SKN_LIST_Y = 28, SKN_ROW_H = 17, SKN_LIST_MAX = 11;
+static const int SKN_GRID_Y = 234, SKN_BTN_Y = 406;
+static int g_skinSel = -1;
+
+static int skinsTotal() { return (int)g_presets.size() + (int)g_customSkins.size(); }
+static Skin* skinAt(int i) {
+    if (i >= 0 && i < (int)g_presets.size()) return &g_presets[i];
+    int j = i - (int)g_presets.size();
+    if (j >= 0 && j < (int)g_customSkins.size()) return &g_customSkins[j];
+    return nullptr;
+}
+static RECT skinRowRect(int i) {
+    int y = SKN_LIST_Y + i * SKN_ROW_H;
+    return { 6, y, SKNW - 6, y + SKN_ROW_H - 1 };
+}
+static RECT swatchRect(int i) {  // i in 0..SC_COUNT-1, two columns of seven
+    int col = i / 7, row = i % 7;
+    int x = 8 + col * 148, y = SKN_GRID_Y + row * 24;
+    return { x, y, x + 30, y + 18 };
+}
+static RECT skinSaveRect()   { return { 8,       SKN_BTN_Y, 104, SKN_BTN_Y + 20 }; }
+static RECT skinRevertRect() { return { 112,     SKN_BTN_Y, 208, SKN_BTN_Y + 20 }; }
+
+static COLORREF parseRGB(const std::wstring& t, COLORREF def) {
+    if (t.size() < 6) return def;
+    unsigned long v = wcstoul(t.c_str(), nullptr, 16);
+    return RGB((v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF);
+}
+static std::wstring rgbToHex(COLORREF c) {
+    wchar_t b[8];
+    swprintf(b, 8, L"%02X%02X%02X", GetRValue(c), GetGValue(c), GetBValue(c));
+    return b;
+}
+static std::wstring skinsDir() { return appDataDir() + L"\\skins"; }
+
+static void writeSkinFile(const Skin& sk) {
+    std::wstring dir = skinsDir();
+    CreateDirectoryW(dir.c_str(), nullptr);
+    std::wstring nm = sk.name;
+    for (auto& ch : nm) if (ch == L'\\' || ch == L'/' || ch == L':' || ch == L'*' ||
+                            ch == L'?' || ch == L'"' || ch == L'<' || ch == L'>' || ch == L'|')
+        ch = L'_';
+    std::wstring path = dir + L"\\" + nm + L".mqskin";
+    WritePrivateProfileStringW(L"Skin", L"Name", sk.name.c_str(), path.c_str());
+    for (int i = 0; i < SC_COUNT; i++) {
+        std::wstring k = L"C" + std::to_wstring(i);
+        WritePrivateProfileStringW(L"Skin", k.c_str(), rgbToHex(sk.c[i]).c_str(), path.c_str());
+    }
+    if (!sk.artPath.empty())
+        WritePrivateProfileStringW(L"Skin", L"Art", sk.artPath.c_str(), path.c_str());
+}
+
+static void loadCustomSkins() {
+    g_customSkins.clear();
+    std::wstring pat = skinsDir() + L"\\*.mqskin";
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pat.c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        std::wstring path = skinsDir() + L"\\" + fd.cFileName;
+        Skin sk; wchar_t b[512];
+        GetPrivateProfileStringW(L"Skin", L"Name", L"", b, 512, path.c_str());
+        sk.name = b;
+        for (int i = 0; i < SC_COUNT; i++) {
+            GetPrivateProfileStringW(L"Skin", (L"C" + std::to_wstring(i)).c_str(),
+                                     L"", b, 512, path.c_str());
+            sk.c[i] = parseRGB(b, RGB(128, 128, 128));
+        }
+        GetPrivateProfileStringW(L"Skin", L"Art", L"", b, 512, path.c_str());
+        sk.artPath = b;
+        if (!sk.name.empty()) g_customSkins.push_back(sk);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+
+static void chooseSkinColor(int ci) {
+    CHOOSECOLORW cc = {};
+    cc.lStructSize = sizeof(cc);
+    cc.hwndOwner = g.hSkins;
+    static COLORREF cust[16] = {};
+    cc.lpCustColors = cust;
+    cc.rgbResult = g_skin.c[ci];
+    cc.Flags = CC_FULLOPEN | CC_RGBINIT;
+    if (ChooseColorW(&cc)) {
+        g_skin.c[ci] = cc.rgbResult;
+        applySkin(g_skin);
+        InvalidateRect(g.hSkins, nullptr, FALSE);
+    }
+}
+
+static void saveCustomSkinAs() {
+    auto exists = [&](const std::wstring& nm) {
+        for (auto& c : g_customSkins) if (c.name == nm) return true;
+        for (auto& p : g_presets) if (p.name == nm) return true;
+        return false;
+    };
+    int n = 1; std::wstring nm;
+    do { nm = L"Custom " + std::to_wstring(n); n++; } while (exists(nm));
+    Skin sk = g_skin;
+    sk.name = nm;
+    writeSkinFile(sk);
+    g_customSkins.push_back(sk);
+    g_skin = sk;
+    g_skinSel = skinsTotal() - 1;
+    applySkin(g_skin);
+    InvalidateRect(g.hSkins, nullptr, FALSE);
+    setErrMsg(L"skin saved: " + nm);
+}
+
+static void revertSkin() {
+    Skin* sk = skinAt(g_skinSel);
+    if (!sk) return;
+    g_skin = *sk;             // reload the saved version, dropping edits
+    applySkin(g_skin);
+    InvalidateRect(g.hSkins, nullptr, FALSE);
+}
+
+static void paintSkins(HDC target) {
+    RECT cr; GetClientRect(g.hSkins, &cr);
+    int cw = cr.right, chh = cr.bottom;
+    if (cw <= 0 || chh <= 0) return;
+    HDC mem = CreateCompatibleDC(target);
+    HBITMAP bmp = CreateCompatibleBitmap(target, cw, chh);
+    HBITMAP oldBmp = (HBITMAP)SelectObject(mem, bmp);
+    HDC dc = mem;
+    SetBkMode(dc, TRANSPARENT);
+
+    fillGrad(dc, cr, theme::mix(theme::BG, RGB(30, 8, 10), 0.35), theme::BG);
+
+    // title strip
+    RECT title = { 0, 0, cw, 14 };
+    fillGrad(dc, title, theme::mix(theme::PANEL2, RGB(255, 255, 255), 0.06), theme::PANEL);
+    RECT thi = { 0, 0, cw, 1 };
+    fillR(dc, thi, theme::mix(theme::PANEL2, RGB(255, 255, 255), 0.14));
+    RECT tline = { 0, 14, cw, 15 };
+    fillR(dc, tline, theme::RED_DIM);
+    SelectObject(dc, g.fSmall);
+    SetTextColor(dc, theme::RED_HI);
+    RECT tt = title; tt.left = 4;
+    DrawTextW(dc, L"MEQUAVAMP SKINS", -1, &tt, DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+
+    // --- skin list ---
+    SetTextColor(dc, theme::TEXT_DIM);
+    RECT lab = { 8, 16, cw - 8, 27 };
+    DrawTextW(dc, L"SKINS — click to apply", -1, &lab, DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+    int total = skinsTotal();
+    for (int i = 0; i < total && i < SKN_LIST_MAX; i++) {
+        Skin* sk = skinAt(i);
+        if (!sk) continue;
+        RECT rr = skinRowRect(i);
+        bool selected = (i == g_skinSel);
+        fillR(dc, rr, selected ? theme::SEL_BG : ((i & 1) ? theme::PANEL : theme::BG));
+        if (selected) {
+            RECT t1 = { rr.left, rr.top, rr.right, rr.top + 1 };
+            fillR(dc, t1, theme::mix(theme::SEL_BG, RGB(255, 255, 255), 0.10));
+        }
+        SelectObject(dc, g.fUi);
+        SetTextColor(dc, selected ? theme::RED_HI : theme::TEXT);
+        RECT nm = rr; nm.left += 6; nm.right -= 66;
+        DrawTextW(dc, sk->name.c_str(), -1, &nm, DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
+        COLORREF dots[4] = { sk->c[SC_BG], sk->c[SC_RED], sk->c[SC_RED_HI], sk->c[SC_EMBER] };
+        int dy = (rr.top + rr.bottom) / 2;
+        for (int d = 0; d < 4; d++) {
+            int dx = rr.right - 58 + d * 14;
+            HBRUSH ob = (HBRUSH)SelectObject(dc, brushFor(dots[d]));
+            HPEN op = (HPEN)SelectObject(dc, GetStockObject(NULL_PEN));
+            Ellipse(dc, dx, dy - 5, dx + 10, dy + 5);
+            SelectObject(dc, op); SelectObject(dc, ob);
+        }
+    }
+
+    // --- color grid ---
+    RECT div = { 4, SKN_GRID_Y - 16, cw - 4, SKN_GRID_Y - 15 };
+    fillR(dc, div, theme::RED_DIM);
+    SetTextColor(dc, theme::TEXT_DIM);
+    RECT clab = { 8, SKN_GRID_Y - 14, cw - 8, SKN_GRID_Y - 3 };
+    DrawTextW(dc, L"COLORS — click a swatch to edit", -1, &clab, DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+    for (int i = 0; i < SC_COUNT; i++) {
+        RECT box = swatchRect(i);
+        fillR(dc, box, g_skin.c[i]);
+        bevel(dc, box, theme::mix(g_skin.c[i], RGB(255, 255, 255), 0.35),
+                     theme::mix(g_skin.c[i], RGB(0, 0, 0), 0.45));
+        FrameRect(dc, &box, brushFor(theme::PANEL2));
+        SelectObject(dc, g.fTiny);
+        SetTextColor(dc, theme::TEXT_DIM);
+        RECT lr = { box.right + 5, box.top, box.right + 104, box.bottom };
+        DrawTextW(dc, skinColorLabel[i], -1, &lr, DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+    }
+
+    // --- buttons ---
+    struct { RECT r; const wchar_t* label; } btns[2] = {
+        { skinSaveRect(),   L"SAVE AS CUSTOM" },
+        { skinRevertRect(), L"REVERT" },
+    };
+    SelectObject(dc, g.fSmall);
+    for (auto& b : btns) {
+        fillR(dc, b.r, theme::PANEL);
+        bevel(dc, b.r, theme::mix(theme::PANEL2, RGB(255, 255, 255), 0.10),
+                     theme::mix(theme::PANEL, RGB(0, 0, 0), 0.45));
+        FrameRect(dc, &b.r, brushFor(theme::RED_DIM));
+        SetTextColor(dc, theme::TEXT);
+        DrawTextW(dc, b.label, -1, &b.r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
+
+    FrameRect(dc, &cr, brushFor(theme::RED_DIM));
+    BitBlt(target, 0, 0, cw, chh, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+}
+
+static LRESULT CALLBACK SkinsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_NCHITTEST: {
+        POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        ScreenToClient(hwnd, &pt);
+        if (pt.y < 14) return HTCAPTION;  // drag by the title strip
+        return HTCLIENT;
+    }
+    case WM_NCLBUTTONDBLCLK:
+        if (wp == HTCAPTION) { ShowWindow(hwnd, SW_MINIMIZE); return 0; }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        paintSkins(dc);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_LBUTTONDOWN: {
+        POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        int total = skinsTotal();
+        for (int i = 0; i < total && i < SKN_LIST_MAX; i++) {
+            RECT rr = skinRowRect(i);
+            if (PtInRect(&rr, pt)) {
+                Skin* sk = skinAt(i);
+                if (sk) { g_skin = *sk; g_skinSel = i; applySkin(g_skin); InvalidateRect(hwnd, nullptr, FALSE); }
+                return 0;
+            }
+        }
+        for (int i = 0; i < SC_COUNT; i++) {
+            RECT box = swatchRect(i);
+            if (PtInRect(&box, pt)) { chooseSkinColor(i); return 0; }
+        }
+        RECT sv = skinSaveRect();
+        if (PtInRect(&sv, pt)) { saveCustomSkinAs(); return 0; }
+        RECT rv = skinRevertRect();
+        if (PtInRect(&rv, pt)) { revertSkin(); return 0; }
+        return 0;
+    }
+    case WM_EXITSIZEMOVE:
+        onSatelliteMoved(hwnd);
+        return 0;
+    case WM_CLOSE:
+        ShowWindow(hwnd, SW_HIDE);
+        g.skinsVisible = false;
+        saveSettings();
+        if (g.hPlayer) InvalidateRect(g.hPlayer, nullptr, FALSE);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void toggleSkins() {
+    g.skinsVisible = !g.skinsVisible;
+    if (g.hSkins) {
+        ShowWindow(g.hSkins, g.skinsVisible ? SW_SHOW : SW_HIDE);
+        if (g.skinsVisible) {
+            // keep the list highlight in sync with the applied skin
+            Skin* cur = skinAt(g_skinSel);
+            if (!cur || cur->name != g_skin.name) {
+                g_skinSel = -1;
+                for (int i = 0; i < skinsTotal(); i++)
+                    if (skinAt(i)->name == g_skin.name) { g_skinSel = i; break; }
+            }
+            InvalidateRect(g.hSkins, nullptr, FALSE);
+        }
+    }
+    dockFollowAll();
+    saveSettings();
+    InvalidateRect(g.hPlayer, nullptr, FALSE);
+}
+
+// ---------------------------------------------------------------------
 // fonts & entry point
 // ---------------------------------------------------------------------
 static HFONT makeFont(int height, const wchar_t* face, int weight, bool italic) {
@@ -2748,6 +3065,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     wc.lpfnWndProc = ArtProc;
     wc.lpszClassName = L"MqvArt";
     RegisterClassExW(&wc);
+    wc.lpfnWndProc = SkinsProc;
+    wc.lpszClassName = L"MqvSkins";
+    RegisterClassExW(&wc);
 
     g.hPlayer = CreateWindowExW(0, L"MqvPlayer", L"MEQUAVAMP",
         WS_POPUP | WS_MINIMIZEBOX,
@@ -2774,6 +3094,17 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
         WS_POPUP | WS_MINIMIZEBOX,
         g.artX, g.artY, ARTW, ATH, nullptr, nullptr, hInst, nullptr);
 
+    {   // keep the editor fully on-screen regardless of saved pos / screen size
+        int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
+        if (g.skinX + SKNW > sw - 8) g.skinX = sw - SKNW - 8;
+        if (g.skinX < 8) g.skinX = 8;
+        if (g.skinY + SKNH > sh - 8) g.skinY = sh - SKNH - 8;
+        if (g.skinY < 8) g.skinY = 8;
+    }
+    g.hSkins = CreateWindowExW(0, L"MqvSkins", L"MEQUAVAMP Skins",
+        WS_POPUP | WS_MINIMIZEBOX,
+        g.skinX, g.skinY, SKNW, SKNH, nullptr, nullptr, hInst, nullptr);
+
     plLoadFrom(g.plPath);
     updateListCaption();
     applyGlobalKeys();
@@ -2781,10 +3112,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     trayAdd();
 
     buildPresetSkins();
+    loadCustomSkins();
     {
         const Skin* target = nullptr;
         for (auto& p : g_presets) if (p.name == g_pendingSkin) { target = &p; break; }
+        if (!target) for (auto& c : g_customSkins) if (c.name == g_pendingSkin) { target = &c; break; }
         applySkin(target ? *target : g_presets[0]);
+        for (int i = 0; i < skinsTotal(); i++)   // highlight the active skin in the editor list
+            if (skinAt(i)->name == g_skin.name) { g_skinSel = i; break; }
     }
 
     ShowWindow(g.hPlayer, SW_SHOW);
@@ -2792,6 +3127,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     if (g.vizVisible && g.hViz) ShowWindow(g.hViz, SW_SHOW);
     if (g.eqVisible && g.hEq) ShowWindow(g.hEq, SW_SHOW);
     if (g.artVisible && g.hArt) ShowWindow(g.hArt, SW_SHOW);
+    if (g.skinsVisible && g.hSkins) ShowWindow(g.hSkins, SW_SHOW);
     UpdateWindow(g.hPlayer);
     dockFollowAll();  // place any docked satellites against the player
 
