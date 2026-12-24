@@ -1118,6 +1118,34 @@ static void drawPlayer(HDC target) {
     DeleteDC(mem);
 }
 
+
+// Drop handler support: a dropped folder contributes the audio files inside
+// it (non-recursive); plain files pass through. Preserves drop order.
+static void expandDroppedPaths(std::vector<std::wstring>& out) {
+    std::vector<std::wstring> result;
+    for (const auto& p : out) {
+        DWORD fa = GetFileAttributesW(p.c_str());
+        if (fa != INVALID_FILE_ATTRIBUTES && (fa & FILE_ATTRIBUTE_DIRECTORY)) {
+            const wchar_t* pats[] = { L"*.mp3", L"*.wav" };
+            for (auto pat : pats) {
+                std::wstring full = p + L"\\" + pat;
+                WIN32_FIND_DATAW fd;
+                HANDLE h = FindFirstFileW(full.c_str(), &fd);
+                if (h != INVALID_HANDLE_VALUE) {
+                    do {
+                        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+                            result.push_back(p + L"\\" + fd.cFileName);
+                    } while (FindNextFileW(h, &fd));
+                    FindClose(h);
+                }
+            }
+        } else {
+            result.push_back(p);
+        }
+    }
+    out = result;
+}
+
 // ---------------------------------------------------------------------
 // player window
 // ---------------------------------------------------------------------
@@ -1365,6 +1393,7 @@ static LRESULT CALLBACK PlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             files.push_back(buf.data());
         }
         DragFinish(hDrop);
+        expandDroppedPaths(files);
         int first = plAddFiles(files);
         if (first >= 0 && !g.engine.hasTrack()) playIndex(first);
         return 0;
@@ -1819,6 +1848,7 @@ static LRESULT CALLBACK ListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             files.push_back(buf.data());
         }
         DragFinish(hDrop);
+        expandDroppedPaths(files);
         plAddFiles(files);
         return 0;
     }

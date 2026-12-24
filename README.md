@@ -21,6 +21,8 @@ visualizer — plus the things Winamp never had:
 - **Click-free everything.** Master-volume fades on load/stop/pause/resume;
   pause stops the voice at a *buffer boundary* so resume is sample-exact
   (no rewind stutter, no pops).
+- **Embedded album art** — ID3v2 APIC/PIC cover decoding (GDI+), shown in
+  its own skinned window. Winamp never had this natively.
 - MP3 **and** WAV, ID3v1/v2 tags, drag & drop, global hotkeys, taskbar
   caption with the current track, rotating debug log.
 
@@ -32,12 +34,14 @@ visualizer — plus the things Winamp never had:
 | **Playlist** | index / title / duration columns, now-playing marker, hover rows, drag-to-reorder, ADD/DIR/DEL/CLR/SAVE/LOAD bar, wheel + scrollbar + keyboard nav |
 | **Visualizer** | 52-band log-spaced FFT spectrum (1024-pt, Hann), peak caps, glow, and a standby wave when nothing's playing so it never looks dead |
 | **Equalizer** | 10 sliders (drag, double-click to zero a band), ON/OFF LED, RESET, persisted |
+| **Album Art** | current track's embedded cover, scale-to-fit; fang placeholder when there's none |
 
 ## Controls
 
 - **Space** play/pause · **Z/X** prev/next · **S** stop · **↑/↓** volume · **←/→** seek 5 s
 - **Ctrl+Alt+←/→/P/S** the same, globally (toggle via right-click menu)
 - Drag files onto either window · double-click a playlist row to play
+- **ART / EQ / PL / VZ** title buttons toggle the extra windows
 - Right-click anything for the menu
 
 ## Build
@@ -80,7 +84,8 @@ engine.cpp  XAudio2: 8-buffer producer pool, boundary pause, fades,
 decoders    minimp3 (MP3, frame-carry, byte-estimate seek + correction),
             native RIFF/WAV (8/16/24/32-bit PCM + float32)
 eq.cpp      10-band RBJ biquads, direct-form I, soft-clip
-tags.cpp    ID3v1 + ID3v2 (incl. unsync), UTF-8/ANSI title parsing
+tags.cpp    ID3v1 + ID3v2 (incl. unsync + APIC/PIC cover art), UTF-8/ANSI
+art.cpp     GDI+ cover-art decode (memory stream) + scale-to-fit draw
 fft.h       iterative radix-2, precomputed tables
 ```
 
