@@ -20,6 +20,7 @@
 
 #define WM_MQ_STREAMEND (WM_APP + 1)
 #define WM_MQ_VOICEERROR (WM_APP + 2)
+#define WM_TRAYICON (WM_APP + 3)
 
 #define IDI_APPICON 101
 
@@ -41,6 +42,7 @@ enum {
 };
 
 enum { HK_NEXT = 2001, HK_PREV, HK_PLAY, HK_STOP };
+enum { ID_TRAY_PLAY = 1201, ID_TRAY_STOP, ID_TRAY_PREV, ID_TRAY_NEXT, ID_TRAY_SHOW, ID_TRAY_EXIT };
 
 struct PlEntry { std::wstring path, display; double dur = 0; };
 
@@ -74,6 +76,7 @@ static double g_dragFrac = 0;
 static int g_marq = 0;
 static int g_seekHoverX = -1; // seek-bar hover preview (-1 = none)
 static ArtImage g_art;        // current track's embedded cover art
+static UINT g_msgTaskbarCreated = 0;
 // playlist drag-reorder state
 static int g_dragRow = -1;
 static bool g_dragging = false;
@@ -1173,7 +1176,64 @@ static void playerMenuCmd(int cmd) {
     }
 }
 
+// ---------------------------------------------------------------------
+// system tray (classic Winamp: icon + right-click menu; also the way
+// back when the WS_POPUP player is minimized and has no taskbar button)
+// ---------------------------------------------------------------------
+static void trayAdd() {
+    if (!g.hPlayer) return;
+    NOTIFYICONDATAW nid = {};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = g.hPlayer;
+    nid.uID = 1;
+    nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    nid.uCallbackMessage = WM_TRAYICON;
+    nid.hIcon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APPICON));
+    wcsncpy(nid.szTip, L"MEQUAVAMP", 63);
+    Shell_NotifyIconW(NIM_ADD, &nid);
+}
+
+static void trayRemove() {
+    if (!g.hPlayer) return;
+    NOTIFYICONDATAW nid = {};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = g.hPlayer;
+    nid.uID = 1;
+    Shell_NotifyIconW(NIM_DELETE, &nid);
+}
+
+static void trayMenu() {
+    POINT pt;
+    GetCursorPos(&pt);
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING, ID_TRAY_PLAY,
+        (g.engine.isPlaying() && !g.engine.isPaused()) ? L"&Pause" : L"&Play");
+    AppendMenuW(m, MF_STRING, ID_TRAY_STOP, L"S&top");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, ID_TRAY_PREV, L"&Previous");
+    AppendMenuW(m, MF_STRING, ID_TRAY_NEXT, L"&Next");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, ID_TRAY_SHOW, L"&Open MEQUAVAMP");
+    AppendMenuW(m, MF_STRING, ID_TRAY_EXIT, L"E&xit");
+    SetForegroundWindow(g.hPlayer);              // so the menu dismisses on click-away
+    int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, g.hPlayer, nullptr);
+    PostMessageW(g.hPlayer, WM_NULL, 0, 0);      // required for correct menu dismissal
+    DestroyMenu(m);
+    switch (cmd) {
+    case ID_TRAY_PLAY: togglePlay(); break;
+    case ID_TRAY_STOP: stopAll(); break;
+    case ID_TRAY_PREV: advance(-1); break;
+    case ID_TRAY_NEXT: advance(1); break;
+    case ID_TRAY_SHOW:
+        ShowWindow(g.hPlayer, SW_RESTORE);
+        SetForegroundWindow(g.hPlayer);
+        break;
+    case ID_TRAY_EXIT: playerMenuCmd(ID_EXIT); break;
+    }
+}
+
 static LRESULT CALLBACK PlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (g_msgTaskbarCreated && msg == g_msgTaskbarCreated) { trayAdd(); return 0; }
     switch (msg) {
     case WM_CREATE:
         SetTimer(hwnd, 1, 250, nullptr); // position / state refresh
@@ -1354,6 +1414,14 @@ static LRESULT CALLBACK PlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case HK_STOP: stopAll(); return 0;
         }
         return DefWindowProcW(hwnd, msg, wp, lp);
+
+    case WM_TRAYICON:
+        if (LOWORD(lp) == WM_RBUTTONUP) trayMenu();
+        else if (LOWORD(lp) == WM_LBUTTONDBLCLK) {
+            ShowWindow(g.hPlayer, SW_RESTORE);
+            SetForegroundWindow(g.hPlayer);
+        }
+        return 0;
 
     case WM_PAINT: {
         PAINTSTRUCT ps;
@@ -2443,6 +2511,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     plLoadFrom(g.plPath);
     updateListCaption();
     applyGlobalKeys();
+    g_msgTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+    trayAdd();
 
     ShowWindow(g.hPlayer, SW_SHOW);
     if (g.listVisible && g.hList) ShowWindow(g.hList, SW_SHOW);
@@ -2460,6 +2530,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     }
 
     saveSettings();
+    trayRemove();
     g.engine.shutdown();
     g_art.clear();
     artGdiplusShutdown();
