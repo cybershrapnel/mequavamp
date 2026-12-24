@@ -120,6 +120,82 @@ static double probeDuration(const std::wstring& path);
 static void ensureDur(int idx);
 
 // ---------------------------------------------------------------------
+// docking: satellite windows snap to the player's edges and follow it
+// ---------------------------------------------------------------------
+// dock side: 0 = free, 1 = left, 2 = right, 3 = top, 4 = bottom (vs player)
+static int g_dockList = 0, g_dockViz = 0, g_dockEq = 0, g_dockArt = 0;
+
+static int* dockSlotFor(HWND hwnd) {
+    if (hwnd == g.hList) return &g_dockList;
+    if (hwnd == g.hViz)  return &g_dockViz;
+    if (hwnd == g.hEq)   return &g_dockEq;
+    if (hwnd == g.hArt)  return &g_dockArt;
+    return nullptr;
+}
+
+// Which player edge should rect r dock to (0 = none)? It must sit within SNAP
+// of an edge and overlap the player along the perpendicular axis.
+static int computeDockSide(const RECT& r, const RECT& m) {
+    const int SNAP = 30;
+    int vOv = std::min(r.bottom, m.bottom) - std::max(r.top, m.top);
+    int hOv = std::min(r.right, m.right) - std::max(r.left, m.left);
+    if (vOv > 24) {
+        if (abs(r.left - m.right) < SNAP) return 2;  // just right of the player
+        if (abs(r.right - m.left) < SNAP) return 1;  // just left of the player
+    }
+    if (hOv > 24) {
+        if (abs(r.top - m.bottom) < SNAP) return 4;  // just below
+        if (abs(r.bottom - m.top) < SNAP) return 3;  // just above
+    }
+    return 0;
+}
+
+// Place sat flush against edge `side` of rect m, centered on the cross axis.
+static void dockReposition(HWND sat, int side, const RECT& m) {
+    if (!sat || !IsWindow(sat)) return;
+    RECT r; GetWindowRect(sat, &r);
+    int sw = r.right - r.left, sh = r.bottom - r.top;
+    int mh = m.bottom - m.top, mw = m.right - m.left;
+    int nl, nt;
+    switch (side) {
+    case 1:  nl = m.left - sw;            nt = m.top + (mh - sh) / 2;  break;
+    case 2:  nl = m.right;                nt = m.top + (mh - sh) / 2;  break;
+    case 3:  nl = m.left + (mw - sw) / 2; nt = m.top - sh;             break;
+    case 4:  nl = m.left + (mw - sw) / 2; nt = m.bottom;               break;
+    default: return;
+    }
+    SetWindowPos(sat, nullptr, nl, nt, sw, sh, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+static void dockFollowRect(const RECT& m) {
+    if (g.hList && g_dockList && g.listVisible) dockReposition(g.hList, g_dockList, m);
+    if (g.hViz  && g_dockViz  && g.vizVisible)  dockReposition(g.hViz,  g_dockViz,  m);
+    if (g.hEq   && g_dockEq   && g.eqVisible)   dockReposition(g.hEq,   g_dockEq,   m);
+    if (g.hArt  && g_dockArt  && g.artVisible)  dockReposition(g.hArt,  g_dockArt,  m);
+}
+
+static void dockFollowAll() {
+    if (!g.hPlayer || !IsWindow(g.hPlayer)) return;
+    RECT m; GetWindowRect(g.hPlayer, &m);
+    dockFollowRect(m);
+}
+
+// A satellite finished a user drag: snap it to the player if it landed near an
+// edge, else let it go free. Then persist. (Safe for the player too - it has no
+// dock slot, so this just saves for it.)
+static void onSatelliteMoved(HWND hwnd) {
+    int* slot = dockSlotFor(hwnd);
+    if (slot && g.hPlayer && IsWindow(g.hPlayer)) {
+        RECT m; GetWindowRect(g.hPlayer, &m);
+        RECT r; GetWindowRect(hwnd, &r);
+        int side = computeDockSide(r, m);
+        *slot = side;
+        if (side) dockReposition(hwnd, side, m);
+    }
+    saveSettings();
+}
+
+// ---------------------------------------------------------------------
 // playlist logic
 // ---------------------------------------------------------------------
 static void setErrMsg(const std::wstring& m) {
@@ -335,6 +411,7 @@ static void cycleRepeat() {
 static void toggleList() {
     g.listVisible = !g.listVisible;
     if (g.hList) ShowWindow(g.hList, g.listVisible ? SW_SHOW : SW_HIDE);
+    dockFollowAll();
     saveSettings();
     InvalidateRect(g.hPlayer, nullptr, FALSE);
 }
@@ -342,6 +419,7 @@ static void toggleList() {
 static void toggleViz() {
     g.vizVisible = !g.vizVisible;
     if (g.hViz) ShowWindow(g.hViz, g.vizVisible ? SW_SHOW : SW_HIDE);
+    dockFollowAll();
     saveSettings();
     InvalidateRect(g.hPlayer, nullptr, FALSE);
 }
@@ -349,6 +427,7 @@ static void toggleViz() {
 static void toggleEq() {
     g.eqVisible = !g.eqVisible;
     if (g.hEq) ShowWindow(g.hEq, g.eqVisible ? SW_SHOW : SW_HIDE);
+    dockFollowAll();
     saveSettings();
     InvalidateRect(g.hPlayer, nullptr, FALSE);
 }
@@ -356,6 +435,7 @@ static void toggleEq() {
 static void toggleArt() {
     g.artVisible = !g.artVisible;
     if (g.hArt) ShowWindow(g.hArt, g.artVisible ? SW_SHOW : SW_HIDE);
+    dockFollowAll();
     saveSettings();
     InvalidateRect(g.hPlayer, nullptr, FALSE);
 }
@@ -619,6 +699,10 @@ static void saveSettings() {
         iniSet(L"AX", r.left);
         iniSet(L"AY", r.top);
     }
+    iniSet(L"ListDock", g_dockList);
+    iniSet(L"VizDock", g_dockViz);
+    iniSet(L"EqDock", g_dockEq);
+    iniSet(L"ArtDock", g_dockArt);
 }
 
 static void loadSettings() {
@@ -663,6 +747,14 @@ static void loadSettings() {
     if (ex != INT_MIN && ey != INT_MIN) { g.eqX = ex; g.eqY = ey; }
     int ax = iniGet(L"AX", INT_MIN), ay = iniGet(L"AY", INT_MIN);
     if (ax != INT_MIN && ay != INT_MIN) { g.artX = ax; g.artY = ay; }
+    g_dockList = iniGet(L"ListDock", 0);
+    g_dockViz = iniGet(L"VizDock", 0);
+    g_dockEq = iniGet(L"EqDock", 0);
+    g_dockArt = iniGet(L"ArtDock", 0);
+    if (g_dockList < 0 || g_dockList > 4) g_dockList = 0;
+    if (g_dockViz < 0 || g_dockViz > 4) g_dockViz = 0;
+    if (g_dockEq < 0 || g_dockEq > 4) g_dockEq = 0;
+    if (g_dockArt < 0 || g_dockArt > 4) g_dockArt = 0;
 }
 
 static void loadEqSettings() {
@@ -1280,6 +1372,14 @@ static LRESULT CALLBACK PlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
 
+    case WM_MOVING:
+        dockFollowRect(*(RECT*)lp);  // docked satellites track the player live
+        return DefWindowProcW(hwnd, msg, wp, lp);
+
+    case WM_MOVE:
+        dockFollowAll();
+        return DefWindowProcW(hwnd, msg, wp, lp);
+
     case WM_NCLBUTTONDBLCLK:
         if (wp == HTCAPTION) { ShowWindow(hwnd, SW_MINIMIZE); return 0; }
         return DefWindowProcW(hwnd, msg, wp, lp);
@@ -1504,7 +1604,7 @@ static LRESULT CALLBACK PlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
 
     case WM_EXITSIZEMOVE:
-        saveSettings();
+        onSatelliteMoved(hwnd);
         return 0;
 
     case WM_CLOSE:
@@ -1993,7 +2093,7 @@ static LRESULT CALLBACK ListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
 
     case WM_EXITSIZEMOVE:
-        saveSettings();
+        onSatelliteMoved(hwnd);
         return 0;
 
     case WM_CLOSE:
@@ -2159,7 +2259,7 @@ static LRESULT CALLBACK VizProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == HTCAPTION) { ShowWindow(hwnd, SW_MINIMIZE); return 0; }
         return DefWindowProcW(hwnd, msg, wp, lp);
     case WM_EXITSIZEMOVE:
-        saveSettings();
+        onSatelliteMoved(hwnd);
         return 0;
     case WM_TIMER:
         InvalidateRect(hwnd, nullptr, FALSE);
@@ -2406,7 +2506,7 @@ static LRESULT CALLBACK EqProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
 
     case WM_EXITSIZEMOVE:
-        saveSettings();
+        onSatelliteMoved(hwnd);
         return 0;
 
     case WM_CLOSE:
@@ -2494,7 +2594,7 @@ static LRESULT CALLBACK ArtProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_EXITSIZEMOVE:
-        saveSettings();
+        onSatelliteMoved(hwnd);
         return 0;
     case WM_CLOSE:
         ShowWindow(hwnd, SW_HIDE);
@@ -2613,6 +2713,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     if (g.eqVisible && g.hEq) ShowWindow(g.hEq, SW_SHOW);
     if (g.artVisible && g.hArt) ShowWindow(g.hArt, SW_SHOW);
     UpdateWindow(g.hPlayer);
+    dockFollowAll();  // place any docked satellites against the player
 
     logLine(L"=== MEQUAVAMP 2.0 start ===");
 
