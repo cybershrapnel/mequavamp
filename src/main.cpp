@@ -8,6 +8,7 @@
 #include "art.h"
 #include "json.h"
 #include "ace.h"
+#include "web.h"
 #include <windowsx.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -45,7 +46,8 @@ enum Widget { W_NONE = 0, W_PREV, W_PLAY, W_PAUSE, W_STOP, W_NEXT, W_SHUF, W_REP
 enum {
     ID_PLAYPAUSE = 1001, ID_STOP, ID_PREV, ID_NEXT, ID_ADDF, ID_ADDD,
     ID_SHUFC, ID_REPC, ID_VIZM, ID_LSTM, ID_EQM, ID_ARTM, ID_GHK, ID_EXIT,
-    ID_LADD, ID_LDIR, ID_LDEL, ID_LCLR, ID_LSAVE, ID_LLOAD, ID_SKNM, ID_MAGM, ID_ACEM, ID_UISCM
+    ID_LADD, ID_LDIR, ID_LDEL, ID_LCLR, ID_LSAVE, ID_LLOAD, ID_SKNM, ID_MAGM, ID_ACEM, ID_UISCM,
+    ID_WEBM, ID_WEBLIBM, ID_WEBGENM
 };
 
 enum { HK_NEXT = 2001, HK_PREV, HK_PLAY, HK_STOP };
@@ -1493,6 +1495,21 @@ static void playerMenuCmd(int cmd) {
     case ID_MAGM: toggleMagnets(); break;
     case ID_ACEM: toggleStudio(); break;
     case ID_UISCM: cycleUiScale(); break;
+    case ID_WEBM: {
+        if (web::running()) {
+            web::stop();
+            web::setOn(false);
+        } else {
+            std::string werr;
+            if (web::start(&werr)) web::setOn(true);
+            else { setErrMsg(L"web: " + u8tow(werr.c_str())); web::setOn(false); }
+        }
+        web::saveConfig();
+        saveSettings();
+        break;
+    }
+    case ID_WEBLIBM: web::setLib(!web::cfg().lib); web::saveConfig(); break;
+    case ID_WEBGENM: web::setGen(!web::cfg().gen); web::saveConfig(); break;
     case ID_ARTM: toggleArt(); break;
     case ID_SKNM: toggleSkins(); break;
     case ID_GHK:
@@ -1733,6 +1750,9 @@ static LRESULT CALLBACK PlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             swprintf(ul, 32, L"UI scale: %d00%%", g_uiScale);
             AppendMenuW(m, MF_STRING, ID_UISCM, ul);
         }
+        AppendMenuW(m, MF_STRING, ID_WEBM, L"&Web server");
+        AppendMenuW(m, MF_STRING, ID_WEBLIBM, L"Web: serve &library");
+        AppendMenuW(m, MF_STRING, ID_WEBGENM, L"Web: serve &generator");
         AppendMenuW(m, MF_STRING, ID_GHK, L"Global hotkeys");
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(m, MF_STRING, ID_EXIT, L"E&xit");
@@ -1744,6 +1764,12 @@ static LRESULT CALLBACK PlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         CheckMenuItem(m, ID_SKNM, MF_BYCOMMAND | (g.skinsVisible ? MF_CHECKED : MF_UNCHECKED));
         CheckMenuItem(m, ID_MAGM, MF_BYCOMMAND | (g_magnets ? MF_CHECKED : MF_UNCHECKED));
         CheckMenuItem(m, ID_ACEM, MF_BYCOMMAND | (g.aceVisible ? MF_CHECKED : MF_UNCHECKED));
+        {
+            const web::Config& wc = web::cfg();
+            CheckMenuItem(m, ID_WEBM, MF_BYCOMMAND | (wc.on ? MF_CHECKED : MF_UNCHECKED));
+            CheckMenuItem(m, ID_WEBLIBM, MF_BYCOMMAND | (wc.lib ? MF_CHECKED : MF_UNCHECKED));
+            CheckMenuItem(m, ID_WEBGENM, MF_BYCOMMAND | (wc.gen ? MF_CHECKED : MF_UNCHECKED));
+        }
         CheckMenuItem(m, ID_GHK, MF_BYCOMMAND | (g.globalKeys ? MF_CHECKED : MF_UNCHECKED));
         int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, nullptr);
         DestroyMenu(m);
@@ -3502,6 +3528,44 @@ static mj::Ptr cmdGenAdd(const mj::Ptr& cmd) {
     return r;
 }
 
+// ---- Web server control (embedded HTTP deck; see src/web.cpp) ----
+static mj::Ptr cmdWeb(const mj::Ptr& cmd) {
+    if (cmd->find("on")) {
+        bool want = cmd->getB("on");
+        if (want) {
+            std::string err;
+            if (!web::start(&err)) { web::setOn(false); return errR("web: " + err); }
+            web::setOn(true);
+        } else {
+            web::stop();
+            web::setOn(false);
+        }
+    }
+    if (cmd->find("lib")) web::setLib(cmd->getB("lib"));
+    if (cmd->find("gen")) web::setGen(cmd->getB("gen"));
+    if (cmd->find("port")) {
+        if (!web::setPort((int)cmd->getN("port"))) return errR("web: bad port");
+    }
+    if (cmd->find("host")) {
+        if (!web::setHost(u8tow(cmd->getS("host").c_str()))) return errR("web: bad host");
+    }
+    web::saveConfig();
+    auto r = okR();
+    r->set("running", mj::boolean(web::running()));
+    r->set("port", mj::number(web::listenPort() ? web::listenPort() : web::cfg().port));
+    r->set("lib", mj::boolean(web::cfg().lib));
+    r->set("gen", mj::boolean(web::cfg().gen));
+    return r;
+}
+
+static mj::Ptr cmdState(const mj::Ptr& cmd) {
+    auto r = mj::obj();
+    r->set("ok", mj::boolean(true));
+    r->set("status", cmdStatus());
+    r->set("list", cmdList(cmd));
+    return r;
+}
+
 static mj::Ptr agentExec(const mj::Ptr& cmd) {
     if (!cmd || !cmd->isObj()) return errR("command must be a JSON object");
     std::string c = cmd->getS("cmd");
@@ -3554,6 +3618,8 @@ static mj::Ptr agentExec(const mj::Ptr& cmd) {
     if (c == "gen")       return cmdGen(cmd);
     if (c == "genstatus") return cmdGenStatus(cmd);
     if (c == "genadd")    return cmdGenAdd(cmd);
+    if (c == "web")       return cmdWeb(cmd);
+    if (c == "state")     return cmdState(cmd);
     if (c == "remove" || c == "rm" || c == "del" || c == "delete") return cmdRemove(cmd);
     if (c == "sort")   return cmdSort(cmd);
     if (c == "build")  return cmdBuild(cmd);
@@ -4143,6 +4209,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
 
     loadSettings();
     recreateScaledFonts();  // satellite fonts at the persisted UI scale
+    web::loadConfig();
     artGdiplusStartup();
 
     HICON hIcon = LoadIconW(hInst, MAKEINTRESOURCEW(IDI_APPICON));
@@ -4227,6 +4294,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     plLoadFrom(g.plPath);
     updateListCaption();
     applyGlobalKeys();
+    if (web::cfg().on) {
+        std::string werr;
+        if (!web::start(&werr)) logLine(L"web: start failed: " + u8tow(werr.c_str()));
+    }
     g_msgTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     trayAdd();
 
@@ -4260,6 +4331,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     }
 
     saveSettings();
+    web::stop();
     ace::stopWorker();
     trayRemove();
     g.engine.shutdown();
