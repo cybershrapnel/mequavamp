@@ -28,7 +28,7 @@ struct Status {
 struct Take {
     std::string id;                  // job id ("#i" suffix for batch items)
     std::string file;                // absolute path of the generated audio
-    int seed = -1;
+    long long seed = -1;                  // ACE-Step seeds are uint32 — don't overflow int
     int bpm = 0;
     double duration = 0;
     double secs = 0;                 // generation wall time

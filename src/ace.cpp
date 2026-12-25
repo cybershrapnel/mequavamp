@@ -67,7 +67,7 @@ void takeFromJson(const mj::Ptr& v, const std::wstring& fallbackId, std::vector<
         t.id = (files.size() > 1) ? (id + "#" + std::to_string(i)) : id;
         t.file = files[i]->str;
         if (seedsP && (*seedsP)->isArr() && i < (*seedsP)->arr.size() && (*seedsP)->arr[i]->isNum())
-            t.seed = (int)(*seedsP)->arr[i]->num;
+            t.seed = (long long)(*seedsP)->arr[i]->num;
         t.bpm = bpm; t.duration = dur; t.secs = secs;
         t.keyscale = ks; t.tier = tier; t.dit = dit; t.lm = lm;
         out->push_back(t);

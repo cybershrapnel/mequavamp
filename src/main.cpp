@@ -40,12 +40,12 @@ constexpr int EQ_SY0 = 40, EQ_SH = 120;
 constexpr int ACEW = 470, ACEH = 432;           // AceStep studio window
 enum { IDC_ACE_CAP = 301, IDC_ACE_LRC = 302 };  // studio EDIT controls
 
-enum Widget { W_NONE = 0, W_PREV, W_PLAY, W_PAUSE, W_STOP, W_NEXT, W_SHUF, W_REP, W_EQ, W_PL, W_VZ, W_AA, W_SKIN, W_MAG, W_GEN };
+enum Widget { W_NONE = 0, W_PREV, W_PLAY, W_PAUSE, W_STOP, W_NEXT, W_SHUF, W_REP, W_EQ, W_PL, W_VZ, W_AA, W_SKIN, W_MAG, W_GEN, W_SIZE };
 
 enum {
     ID_PLAYPAUSE = 1001, ID_STOP, ID_PREV, ID_NEXT, ID_ADDF, ID_ADDD,
     ID_SHUFC, ID_REPC, ID_VIZM, ID_LSTM, ID_EQM, ID_ARTM, ID_GHK, ID_EXIT,
-    ID_LADD, ID_LDIR, ID_LDEL, ID_LCLR, ID_LSAVE, ID_LLOAD, ID_SKNM, ID_MAGM, ID_ACEM
+    ID_LADD, ID_LDIR, ID_LDEL, ID_LCLR, ID_LSAVE, ID_LLOAD, ID_SKNM, ID_MAGM, ID_ACEM, ID_UISCM
 };
 
 enum { HK_NEXT = 2001, HK_PREV, HK_PLAY, HK_STOP };
@@ -121,6 +121,8 @@ static void toggleArt();
 static void toggleSkins();
 static void toggleMagnets();
 static void toggleStudio();
+static void cycleUiScale();
+static void recreateScaledFonts();
 static void loadArtForCurrent();
 static void saveSettings();
 static void setErrMsg(const std::wstring& m);
@@ -139,6 +141,10 @@ static int g_dockList = 0, g_dockViz = 0, g_dockEq = 0, g_dockArt = 0, g_dockSki
 static bool g_magnets = true;  // magnetic sticky docking on/off
 static int g_uiScale = 1;      // satellite UI scale: 1 / 2 / 3
 static inline int S(int v) { return v * g_uiScale; }
+// playlist geometry scales with g_uiScale (the constants above stay 1x bases)
+static int rowH()    { return ROW_H * g_uiScale; }
+static int hdrH()    { return LIST_HDR_H * g_uiScale; }
+static int btnBarH() { return LIST_BTN_H * g_uiScale; }
 
 // ---------------------------------------------------------------------
 // ACE studio state (the worker bridge itself lives in ace.h / ace.cpp)
@@ -365,7 +371,11 @@ static int nextIndexAfter(int i) {
 static void setCaptionForTrack() {
     if (!g.hPlayer) return;
     std::wstring t = L"MEQUAVAMP";
-    if (g.cur >= 0 && g.cur < (int)g.pl.size()) t += L" - " + g.pl[g.cur].display;
+    if (g.cur >= 0 && g.cur < (int)g.pl.size()) {
+        const std::wstring& d = g.pl[g.cur].display;
+        // a track title that already carries the brand must not double-prefix
+        t = (d.rfind(L"MEQUAVAMP", 0) == 0) ? d : (L"MEQUAVAMP - " + d);
+    }
     SetWindowTextW(g.hPlayer, t.c_str());
 }
 
@@ -384,8 +394,8 @@ static void syncGaplessUi(int newIndex) {
     setCaptionForTrack();
     if (g.listVisible && g.hList) {
         RECT cr; GetClientRect(g.hList, &cr);
-        int listH = cr.bottom - LIST_BTN_H - LIST_HDR_H;
-        int vis = listH / ROW_H;
+        int listH = cr.bottom - btnBarH() - hdrH();
+        int vis = listH / rowH();
         if (vis < 1) vis = 1;
         if (newIndex < g.listTop) g.listTop = newIndex;
         else if (newIndex >= g.listTop + vis) g.listTop = newIndex - vis + 1;
@@ -806,8 +816,8 @@ static void saveSettings() {
         GetWindowRect(g.hList, &r);
         iniSet(L"LX", r.left);
         iniSet(L"LY", r.top);
-        iniSet(L"LW", r.right - r.left);
-        iniSet(L"LH", r.bottom - r.top);
+        iniSet(L"LW", (r.right - r.left) / g_uiScale);   // persist the 1x base size
+        iniSet(L"LH", (r.bottom - r.top) / g_uiScale);
     }
     if (g.hViz && g.vizVisible && IsWindow(g.hViz)) {
         GetWindowRect(g.hViz, &r);
@@ -857,21 +867,25 @@ static void saveSettings() {
 
 static void loadSettings() {
     int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
+    g_uiScale = iniGet(L"UiScale", 1);           // read BEFORE defaults: S() below
+    if (g_uiScale < 1) g_uiScale = 1;
+    if (g_uiScale > 3) g_uiScale = 3;
+    g_magnets = iniGet(L"Magnets", 1) != 0;
     g.startX = sw - PW - 40;
     g.startY = sh - PH - 120;
-    g.listX = g.startX - 320;
-    g.listY = g.startY - 60;
+    g.listX = g.startX - S(320);
+    g.listY = g.startY - S(60);
     g.listW = 300;
     g.listH = 300;
     g.vizX = g.startX;
-    g.vizY = g.startY - 92;
+    g.vizY = g.startY - S(92);
     g.eqX = g.startX + PW + 12;
     g.eqY = g.startY;
-    g.artX = g.eqX + EQW + 12;
+    g.artX = g.eqX + S(EQW) + 12;
     g.artY = g.startY;
-    g.skinX = g.startX - 320;
+    g.skinX = g.startX - S(320);
     g.skinY = 160;
-    g.aceX = g.startX - ACEW - 12;
+    g.aceX = g.startX - S(ACEW) - 12;
     g.aceY = g.startY;
 
     g.volume = iniGet(L"Volume", 70);
@@ -915,10 +929,6 @@ static void loadSettings() {
     if (g_dockArt < 0 || g_dockArt > 4) g_dockArt = 0;
     if (g_dockSkins < 0 || g_dockSkins > 4) g_dockSkins = 0;
     g_pendingSkin = iniGetStr(L"Skin", L"Blood Moon");
-    g_magnets = iniGet(L"Magnets", 1) != 0;
-    g_uiScale = iniGet(L"UiScale", 1);
-    if (g_uiScale < 1) g_uiScale = 1;
-    if (g_uiScale > 3) g_uiScale = 3;
     g.aceVisible = iniGet(L"AceVisible", 0) != 0;
     g_aceTier = iniGet(L"AceTier", 0);
     g_aceThink = iniGet(L"AceThink", 1) != 0;
@@ -964,7 +974,7 @@ static void applyGlobalKeys() {
 // ---------------------------------------------------------------------
 struct Layout {
     RECT title;
-    RECT bAa, bEq, bPl, bVz, bSkn, bMag, bGen;
+    RECT bAa, bEq, bPl, bVz, bSkn, bMag, bGen, bSize;
     RECT track;
     RECT bPrev, bPlay, bPause, bStop, bNext;
     RECT bShuf, bRep;
@@ -986,6 +996,7 @@ static Layout computeLayout() {
     L.bSkn = { L.bAa.left - gap - bw, by, L.bAa.left - gap, by + bh };
     L.bMag = { L.bSkn.left - gap - bw, by, L.bSkn.left - gap, by + bh };
     L.bGen = { L.bMag.left - gap - bw, by, L.bMag.left - gap, by + bh };
+    L.bSize = { L.bGen.left - gap - bw, by, L.bGen.left - gap, by + bh };
     L.track = { 4, 17, PW - 4, 31 };
     L.bPrev = { 4, 33, 22, 49 };
     L.bPlay = { 24, 33, 42, 49 };
@@ -1018,6 +1029,7 @@ static Widget hitWidget(POINT pt) {
     if (PtInRect(&L.bSkn, pt)) return W_SKIN;
     if (PtInRect(&L.bMag, pt)) return W_MAG;
     if (PtInRect(&L.bGen, pt)) return W_GEN;
+    if (PtInRect(&L.bSize, pt)) return W_SIZE;
     return W_NONE;
 }
 
@@ -1040,6 +1052,7 @@ static void doWidget(int w) {
     case W_SKIN: toggleSkins(); break;
     case W_MAG: toggleMagnets(); break;
     case W_GEN: toggleStudio(); break;
+    case W_SIZE: cycleUiScale(); break;
     default: break;
     }
 }
@@ -1284,6 +1297,10 @@ static void drawPlayer(HDC target) {
     drawTitleBtn(dc, L.bSkn, L"SKN", g_hover == W_SKIN, g_press == W_SKIN, g.skinsVisible);
     drawTitleBtn(dc, L.bMag, L"MAG", g_hover == W_MAG, g_press == W_MAG, g_magnets);
     drawTitleBtn(dc, L.bGen, L"GEN", g_hover == W_GEN, g_press == W_GEN, g.aceVisible);
+    {
+        wchar_t szl[3] = { (wchar_t)(L'0' + g_uiScale), L'X', 0 };  // 1X / 2X / 3X
+        drawTitleBtn(dc, L.bSize, szl, g_hover == W_SIZE, g_press == W_SIZE, g_uiScale > 1);
+    }
 
     // ---- track row (marquee) with top inner shadow ----
     RECT shadow = { 0, 16, cw, 17 };
@@ -1475,6 +1492,7 @@ static void playerMenuCmd(int cmd) {
     case ID_EQM: toggleEq(); break;
     case ID_MAGM: toggleMagnets(); break;
     case ID_ACEM: toggleStudio(); break;
+    case ID_UISCM: cycleUiScale(); break;
     case ID_ARTM: toggleArt(); break;
     case ID_SKNM: toggleSkins(); break;
     case ID_GHK:
@@ -1563,7 +1581,8 @@ static LRESULT CALLBACK PlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         Layout L = computeLayout();
         if (PtInRect(&L.bAa, pt) || PtInRect(&L.bEq, pt) ||
             PtInRect(&L.bPl, pt) || PtInRect(&L.bVz, pt) || PtInRect(&L.bSkn, pt) ||
-            PtInRect(&L.bMag, pt) || PtInRect(&L.bGen, pt))
+            PtInRect(&L.bMag, pt) || PtInRect(&L.bGen, pt) ||
+            PtInRect(&L.bSize, pt))
             return HTCLIENT;
         if (pt.y < 15) return HTCAPTION; // system-drag the skinned title bar
         return DefWindowProcW(hwnd, msg, wp, lp);
@@ -1709,6 +1728,11 @@ static LRESULT CALLBACK PlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         AppendMenuW(m, MF_STRING, ID_SKNM, L"&Skins...");
         AppendMenuW(m, MF_STRING, ID_MAGM, L"Magnetic &docking");
         AppendMenuW(m, MF_STRING, ID_ACEM, L"AceStep &Studio...");
+        {
+            wchar_t ul[32];
+            swprintf(ul, 32, L"UI scale: %d00%%", g_uiScale);
+            AppendMenuW(m, MF_STRING, ID_UISCM, ul);
+        }
         AppendMenuW(m, MF_STRING, ID_GHK, L"Global hotkeys");
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(m, MF_STRING, ID_EXIT, L"E&xit");
@@ -1827,12 +1851,12 @@ static LRESULT CALLBACK PlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 // playlist window
 // ---------------------------------------------------------------------
 static void listButtonRects(RECT out[6], int cw, int listH) {
-    const int gap = 2, margin = 4;
+    const int gap = S(2), margin = S(4);
     int bw = (cw - 2 * margin - 5 * gap) / 6;
-    if (bw < 20) bw = 20;
+    if (bw < S(20)) bw = S(20);
     for (int i = 0; i < 6; i++) {
         int x = margin + i * (bw + gap);
-        out[i] = { x, listH + 3, x + bw, listH + 3 + 16 };
+        out[i] = { x, listH + S(3), x + bw, listH + S(3) + S(16) };
     }
 }
 
@@ -1840,8 +1864,8 @@ static void ensureListVisible() {
     if (!g.hList) return;
     RECT cr;
     GetClientRect(g.hList, &cr);
-    int listH = cr.bottom - LIST_BTN_H - LIST_HDR_H;
-    int vis = listH / ROW_H;
+    int listH = cr.bottom - btnBarH() - hdrH();
+    int vis = listH / rowH();
     if (vis < 1) vis = 1;
     int count = (int)g.pl.size();
     int maxTop = count > vis ? count - vis : 0;
@@ -1875,12 +1899,12 @@ static void paintList(HWND hwnd, HDC target) {
     HDC dc = mem;
     SetBkMode(dc, TRANSPARENT);
 
-    int listH = chh - LIST_BTN_H - LIST_HDR_H;
-    if (listH < ROW_H) listH = ROW_H;
+    int listH = chh - btnBarH() - hdrH();
+    if (listH < rowH()) listH = rowH();
     fillR(dc, { 0, 0, cw, chh }, theme::BG);
 
     int count = (int)g.pl.size();
-    int vis = listH / ROW_H;
+    int vis = listH / rowH();
     if (vis < 1) vis = 1;
     int maxTop = count > vis ? count - vis : 0;
     if (g.listTop > maxTop) g.listTop = maxTop;
@@ -1888,17 +1912,17 @@ static void paintList(HWND hwnd, HDC target) {
 
     // title / drag header strip
     {
-        RECT hdr = { 0, 0, cw, LIST_HDR_H };
+        RECT hdr = { 0, 0, cw, hdrH() };
         fillGrad(dc, hdr, theme::mix(theme::PANEL2, RGB(255, 255, 255), 0.06), theme::PANEL);
-        RECT hline = { 0, LIST_HDR_H - 1, cw, LIST_HDR_H };
+        RECT hline = { 0, hdrH() - 1, cw, hdrH() };
         fillR(dc, hline, theme::RED_DIM);
         SelectObject(dc, g.fSmall);
         SetTextColor(dc, theme::RED_HI);
-        RECT ht = { 6, 0, cw - 78, LIST_HDR_H };
+        RECT ht = { S(6), 0, cw - S(78), hdrH() };
         DrawTextW(dc, L"MEQUAVAMP PLAYLIST", -1, &ht,
                   DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT);
         SetTextColor(dc, theme::TEXT_DIM);
-        RECT hcnt = { cw - 82, 0, cw - 6, LIST_HDR_H };
+        RECT hcnt = { cw - S(82), 0, cw - S(6), hdrH() };
         std::wstring cnt = std::to_wstring(count) + (count == 1 ? L" track" : L" tracks");
         DrawTextW(dc, cnt.c_str(), -1, &hcnt,
                   DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
@@ -1907,7 +1931,7 @@ static void paintList(HWND hwnd, HDC target) {
     SelectObject(dc, g.fUi);
     if (count == 0) {
         SetTextColor(dc, theme::TEXT_DIM);
-        RECT hint = { 10, LIST_HDR_H + listH / 2 - 8, cw - 10, LIST_HDR_H + listH / 2 + 8 };
+        RECT hint = { S(10), hdrH() + listH / 2 - S(8), cw - S(10), hdrH() + listH / 2 + S(8) };
         DrawTextW(dc, L"Playlist is empty — ADD files or drop them here",
                   -1, &hint, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
@@ -1915,7 +1939,7 @@ static void paintList(HWND hwnd, HDC target) {
         int idx = g.listTop + r;
         if (idx >= count) break;
         ensureDur(idx);
-        RECT rr = { 0, LIST_HDR_H + r * ROW_H, cw, LIST_HDR_H + r * ROW_H + ROW_H };
+        RECT rr = { 0, hdrH() + r * rowH(), cw, hdrH() + r * rowH() + rowH() };
         bool selRow = idx == g.sel, curRow = idx == g.cur;
         bool hoverRow = (idx == g_hoverListRow) && !selRow && !curRow;
         COLORREF bg = selRow ? theme::SEL_BG
@@ -1932,7 +1956,7 @@ static void paintList(HWND hwnd, HDC target) {
         // index number (dim, right-aligned in a 26px column)
         SelectObject(dc, g.fSmall);
         SetTextColor(dc, curRow ? theme::mix(theme::RED, theme::TEXT_DIM, 0.5) : theme::mix(theme::TEXT_DIM, theme::BG, 0.35));
-        RECT ir = { 4, rr.top, 30, rr.bottom };
+        RECT ir = { S(4), rr.top, S(30), rr.bottom };
         std::wstring num = std::to_wstring(idx + 1);
         DrawTextW(dc, num.c_str(), -1, &ir, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
@@ -1940,10 +1964,10 @@ static void paintList(HWND hwnd, HDC target) {
         SelectObject(dc, g.fUi);
         SetTextColor(dc, curRow ? theme::RED_HI : (selRow ? theme::TEXT : theme::TEXT));
         RECT tr = rr;
-        tr.left += curRow ? 40 : 36;
-        tr.right -= 46;
+        tr.left += curRow ? S(40) : S(36);
+        tr.right -= S(46);
         if (curRow) {
-            POINT pm[3] = { { tr.left - 12, rr.top + 4 }, { tr.left - 12, rr.top + 12 }, { tr.left - 5, rr.top + 8 } };
+            POINT pm[3] = { { tr.left - S(12), rr.top + S(4) }, { tr.left - S(12), rr.top + S(12) }, { tr.left - S(5), rr.top + S(8) } };
             polyFill(dc, pm, 3, theme::RED_HI);
         }
         DrawTextW(dc, g.pl[idx].display.c_str(), -1, &tr,
@@ -1952,7 +1976,7 @@ static void paintList(HWND hwnd, HDC target) {
         // duration (right, dim LED-ish)
         SelectObject(dc, g.fSmall);
         SetTextColor(dc, curRow ? theme::LED_TXT : theme::mix(theme::TEXT_DIM, theme::BG, 0.25));
-        RECT dr = { cw - 44, rr.top, cw - 6, rr.bottom };
+        RECT dr = { cw - S(44), rr.top, cw - S(6), rr.bottom };
         std::wstring dtxt = (g.pl[idx].dur > 0) ? fmtTime(g.pl[idx].dur) : L"--:--";
         DrawTextW(dc, dtxt.c_str(), -1, &dr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
@@ -1961,19 +1985,19 @@ static void paintList(HWND hwnd, HDC target) {
     if (g_dragging && g_dragInsert >= 0) {
         int r = g_dragInsert - g.listTop;
         if (r >= 0 && r < vis) {
-            int y = LIST_HDR_H + r * ROW_H;
-            RECT line = { 30, y, cw - 44, y + 2 };
+            int y = hdrH() + r * rowH();
+            RECT line = { S(30), y, cw - S(44), y + S(2) };
             fillR(dc, line, theme::RED_HI);
         }
     }
 
     // button bar
-    RECT bar = { 0, listH + LIST_HDR_H, cw, chh };
+    RECT bar = { 0, listH + hdrH(), cw, chh };
     fillGrad(dc, bar, theme::mix(theme::PANEL2, RGB(255, 255, 255), 0.05), theme::PANEL2);
-    RECT sep = { 0, listH + LIST_HDR_H, cw, listH + LIST_HDR_H + 1 };
+    RECT sep = { 0, listH + hdrH(), cw, listH + hdrH() + 1 };
     fillR(dc, sep, theme::RED_DIM);
     RECT btns[6];
-    listButtonRects(btns, cw, listH + LIST_HDR_H);
+    listButtonRects(btns, cw, listH + hdrH());
     const wchar_t* labels[6] = { L"ADD", L"DIR", L"DEL", L"CLR", L"SAVE", L"LOAD" };
     SelectObject(dc, g.fSmall);
     for (int i = 0; i < 6; i++) {
@@ -2005,7 +2029,7 @@ static LRESULT CALLBACK ListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_NCHITTEST: {
         POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         ScreenToClient(hwnd, &pt);
-        if (pt.y < LIST_HDR_H) return HTCAPTION;  // drag by the header strip
+        if (pt.y < hdrH()) return HTCAPTION;  // drag by the header strip
         return HTCLIENT;
     }
     case WM_NCLBUTTONDBLCLK:
@@ -2045,8 +2069,8 @@ static LRESULT CALLBACK ListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         GetScrollInfo(hwnd, SB_VERT, &si);
         RECT cr;
         GetClientRect(hwnd, &cr);
-        int listH = cr.bottom - LIST_BTN_H - LIST_HDR_H;
-        int vis = listH / ROW_H;
+        int listH = cr.bottom - btnBarH() - hdrH();
+        int vis = listH / rowH();
         if (vis < 1) vis = 1;
         int count = (int)g.pl.size();
         int maxTop = count > vis ? count - vis : 0;
@@ -2075,8 +2099,8 @@ static LRESULT CALLBACK ListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         int delta = GET_WHEEL_DELTA_WPARAM(wp);
         RECT cr;
         GetClientRect(hwnd, &cr);
-        int listH = cr.bottom - LIST_BTN_H - LIST_HDR_H;
-        int vis = listH / ROW_H;
+        int listH = cr.bottom - btnBarH() - hdrH();
+        int vis = listH / rowH();
         if (vis < 1) vis = 1;
         int count = (int)g.pl.size();
         int maxTop = count > vis ? count - vis : 0;
@@ -2091,7 +2115,7 @@ static LRESULT CALLBACK ListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         RECT cr;
         GetClientRect(hwnd, &cr);
-        int listH = cr.bottom - LIST_BTN_H - LIST_HDR_H;
+        int listH = cr.bottom - btnBarH() - hdrH();
         // drag-reorder tracking
         if (g_dragRow >= 0) {
             if (!g_dragging && abs(pt.y - g_dragStartY) > 4) {
@@ -2099,15 +2123,15 @@ static LRESULT CALLBACK ListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 SetCapture(hwnd);
             }
             if (g_dragging) {
-                int listH2 = cr.bottom - LIST_BTN_H - LIST_HDR_H;
-                int vis = listH2 / ROW_H;
+                int listH2 = cr.bottom - btnBarH() - hdrH();
+                int vis = listH2 / rowH();
                 if (vis < 1) vis = 1;
                 int count = (int)g.pl.size();
-                int ry = pt.y - LIST_HDR_H;
+                int ry = pt.y - hdrH();
                 if (ry < 0) ry = 0;
-                int rel = ry / ROW_H;
+                int rel = ry / rowH();
                 int ins = g.listTop + rel;
-                if (ry * 2 >= (rel * 2 + 1) * ROW_H) ins++; // lower half of row
+                if (ry * 2 >= (rel * 2 + 1) * rowH()) ins++; // lower half of row
                 if (ins < 0) ins = 0;
                 if (ins > count) ins = count;
                 if (ins != g_dragInsert) { g_dragInsert = ins; InvalidateRect(hwnd, nullptr, FALSE); }
@@ -2116,8 +2140,8 @@ static LRESULT CALLBACK ListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         // hover highlight
         int hover = -1;
-        if (pt.y >= LIST_HDR_H && pt.y < LIST_HDR_H + listH) {
-            int idx = g.listTop + (pt.y - LIST_HDR_H) / ROW_H;
+        if (pt.y >= hdrH() && pt.y < hdrH() + listH) {
+            int idx = g.listTop + (pt.y - hdrH()) / rowH();
             if (idx >= 0 && idx < (int)g.pl.size()) hover = idx;
         }
         if (hover != g_hoverListRow) {
@@ -2131,16 +2155,16 @@ static LRESULT CALLBACK ListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         RECT cr;
         GetClientRect(hwnd, &cr);
-        int listH = cr.bottom - LIST_BTN_H - LIST_HDR_H;
-        if (pt.y >= listH + LIST_HDR_H) {
+        int listH = cr.bottom - btnBarH() - hdrH();
+        if (pt.y >= listH + hdrH()) {
             RECT btns[6];
-            listButtonRects(btns, cr.right, listH + LIST_HDR_H);
+            listButtonRects(btns, cr.right, listH + hdrH());
             for (int i = 0; i < 6; i++)
                 if (PtInRect(&btns[i], pt)) { listButtonAction(i); return 0; }
             return 0;
         }
-        if (pt.y < LIST_HDR_H) return 0;
-        int idx = g.listTop + (pt.y - LIST_HDR_H) / ROW_H;
+        if (pt.y < hdrH()) return 0;
+        int idx = g.listTop + (pt.y - hdrH()) / rowH();
         if (idx >= 0 && idx < (int)g.pl.size()) {
             g.sel = idx;
             g_dragRow = idx;
@@ -2194,9 +2218,9 @@ static LRESULT CALLBACK ListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         RECT cr;
         GetClientRect(hwnd, &cr);
-        int listH = cr.bottom - LIST_BTN_H - LIST_HDR_H;
-        if (pt.y >= LIST_HDR_H && pt.y < LIST_HDR_H + listH) {
-            int idx = g.listTop + (pt.y - LIST_HDR_H) / ROW_H;
+        int listH = cr.bottom - btnBarH() - hdrH();
+        if (pt.y >= hdrH() && pt.y < hdrH() + listH) {
+            int idx = g.listTop + (pt.y - hdrH()) / rowH();
             if (idx >= 0 && idx < (int)g.pl.size()) playIndex(idx);
         }
         return 0;
@@ -2231,8 +2255,8 @@ static LRESULT CALLBACK ListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         int count = (int)g.pl.size();
         RECT cr;
         GetClientRect(hwnd, &cr);
-        int listH = cr.bottom - LIST_BTN_H - LIST_HDR_H;
-        int vis = listH / ROW_H;
+        int listH = cr.bottom - btnBarH() - hdrH();
+        int vis = listH / rowH();
         if (vis < 1) vis = 1;
         switch (wp) {
         case VK_DELETE: removeSelected(); return 0;
@@ -2493,17 +2517,17 @@ static int g_eqDragBand = -1;
 static int g_eqHoverBand = -1;
 
 static RECT eqSliderRect(int i) {
-    int x = EQ_X0 + i * EQ_PITCH;
-    return { x, EQ_SY0, x + EQ_SW, EQ_SY0 + EQ_SH };
+    int x = S(EQ_X0) + i * S(EQ_PITCH);
+    return { x, S(EQ_SY0), x + S(EQ_SW), S(EQ_SY0) + S(EQ_SH) };
 }
 
-static RECT eqOnRect() { return { 8, 18, 44, 34 }; }
-static RECT eqResetRect() { return { EQW - 44, 18, EQW - 8, 34 }; }
+static RECT eqOnRect() { return { S(8), S(18), S(44), S(34) }; }
+static RECT eqResetRect() { return { S(EQW) - S(44), S(18), S(EQW) - S(8), S(34) }; }
 
 static int eqBandAt(POINT pt) {
     for (int i = 0; i < EQ_SLIDERS; i++) {
         RECT r = eqSliderRect(i);
-        r.left -= 3; r.right += 3; // forgiving grab area
+        r.left -= S(3); r.right += S(3); // forgiving grab area
         if (PtInRect(&r, pt)) return i;
     }
     return -1;
@@ -2537,16 +2561,16 @@ static void paintEq(HDC target) {
     fillGrad(dc, cr, theme::mix(theme::BG, RGB(30, 8, 10), 0.35), theme::BG);
 
     // title strip
-    RECT title = { 0, 0, cw, 14 };
+    RECT title = { 0, 0, cw, S(14) };
     fillGrad(dc, title, theme::mix(theme::PANEL2, RGB(255, 255, 255), 0.06), theme::PANEL);
     RECT thi = { 0, 0, cw, 1 };
     fillR(dc, thi, theme::mix(theme::PANEL2, RGB(255, 255, 255), 0.14));
-    RECT tline = { 0, 14, cw, 15 };
+    RECT tline = { 0, S(14), cw, S(14) + 1 };
     fillR(dc, tline, theme::RED_DIM);
     SelectObject(dc, g.fSmall);
     SetTextColor(dc, theme::RED_HI);
     RECT tt = title;
-    tt.left = 4;
+    tt.left = S(4);
     DrawTextW(dc, L"MEQUAVAMP EQUALIZER", -1, &tt, DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT);
 
     // ON/OFF LED button
@@ -2567,8 +2591,8 @@ static void paintEq(HDC target) {
     DrawTextW(dc, L"RESET", -1, &rr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     // 0 dB reference line across the slider area
-    int zeroY = EQ_SY0 + EQ_SH / 2;
-    RECT zl = { EQ_X0 - 2, zeroY, EQ_X0 + EQ_SLIDERS * EQ_PITCH - (EQ_PITCH - EQ_SW) + 2, zeroY + 1 };
+    int zeroY = S(EQ_SY0) + S(EQ_SH) / 2;
+    RECT zl = { S(EQ_X0) - S(2), zeroY, S(EQ_X0) + EQ_SLIDERS * S(EQ_PITCH) - (S(EQ_PITCH) - S(EQ_SW)) + S(2), zeroY + 1 };
     fillR(dc, zl, theme::mix(theme::TEXT_DIM, theme::BG, 0.55));
 
     // sliders
@@ -2579,31 +2603,31 @@ static void paintEq(HDC target) {
         RECT r = eqSliderRect(i);
         // groove
         int gcx = (r.left + r.right) / 2;
-        RECT groove = { gcx - 2, r.top, gcx + 2, r.bottom };
+        RECT groove = { gcx - S(2), r.top, gcx + S(2), r.bottom };
         fillR(dc, groove, theme::LED_BG);
         bevel(dc, groove, theme::mix(theme::LED_BG, RGB(0, 0, 0), 0.5), theme::mix(theme::LED_BG, RGB(255, 255, 255), 0.06));
         // gain fill from center to thumb
         float db = g.engine.eq().gain(i);
         double frac = (double)(db + EqBank::MAX_GAIN_DB) / (2.0 * EqBank::MAX_GAIN_DB);
-        int thumbY = r.bottom - (int)(frac * (r.bottom - r.top)) - 3;
+        int thumbY = r.bottom - (int)(frac * (r.bottom - r.top)) - S(3);
         COLORREF fillC = on ? theme::mix(theme::RED_DIM, theme::RED, 0.6 + 0.4 * (db > 0 ? 1 : 0))
                             : theme::mix(theme::RED_DIM, theme::BG, 0.4);
         if (db > 0) {
-            RECT f1 = { gcx - 2, thumbY + 3, gcx + 2, zeroY };
+            RECT f1 = { gcx - S(2), thumbY + S(3), gcx + S(2), zeroY };
             fillR(dc, f1, fillC);
         } else if (db < 0) {
-            RECT f2 = { gcx - 2, zeroY, gcx + 2, thumbY + 3 };
+            RECT f2 = { gcx - S(2), zeroY, gcx + S(2), thumbY + S(3) };
             fillR(dc, f2, fillC);
         }
         // thumb
         bool hov = (i == g_eqHoverBand) || (i == g_eqDragBand);
-        RECT thumb = { r.left, thumbY, r.right, thumbY + 6 };
+        RECT thumb = { r.left, thumbY, r.right, thumbY + S(6) };
         fillR(dc, thumb, hov ? theme::RED_HI : theme::RED);
         bevel(dc, thumb, theme::mix(theme::RED_HI, RGB(255, 255, 255), 0.25), theme::mix(theme::RED, RGB(0, 0, 0), 0.45));
         // frequency label
         SelectObject(dc, g.fTiny);
         SetTextColor(dc, hov ? theme::RED_HI : theme::TEXT_DIM);
-        RECT lr = { r.left - 4, EQ_SY0 + EQ_SH + 3, r.right + 4, EQ_SY0 + EQ_SH + 13 };
+        RECT lr = { r.left - S(4), S(EQ_SY0) + S(EQ_SH) + S(3), r.right + S(4), S(EQ_SY0) + S(EQ_SH) + S(13) };
         DrawTextW(dc, flabels[i], -1, &lr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
 
@@ -2628,7 +2652,7 @@ static LRESULT CALLBACK EqProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         ScreenToClient(hwnd, &pt);
         RECT onR = eqOnRect(), rstR = eqResetRect();
         if (PtInRect(&onR, pt) || PtInRect(&rstR, pt)) return HTCLIENT;
-        if (pt.y < 14) return HTCAPTION;
+        if (pt.y < S(14)) return HTCAPTION;
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
 
@@ -2741,20 +2765,20 @@ static void drawArt(HDC target) {
     fillGrad(dc, cr, theme::mix(theme::BG, RGB(30, 8, 10), 0.35), theme::BG);
 
     // title strip (drag handle)
-    RECT title = { 0, 0, cw, 14 };
+    RECT title = { 0, 0, cw, S(14) };
     fillGrad(dc, title, theme::mix(theme::PANEL2, RGB(255, 255, 255), 0.06), theme::PANEL);
     RECT thi = { 0, 0, cw, 1 };
     fillR(dc, thi, theme::mix(theme::PANEL2, RGB(255, 255, 255), 0.14));
-    RECT tline = { 0, 14, cw, 15 };
+    RECT tline = { 0, S(14), cw, S(14) + 1 };
     fillR(dc, tline, theme::RED_DIM);
     SelectObject(dc, g.fSmall);
     SetTextColor(dc, theme::RED_HI);
     RECT tt = title;
-    tt.left = 4;
+    tt.left = S(4);
     DrawTextW(dc, L"ALBUM ART", -1, &tt, DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT);
 
     // art well
-    RECT artArea = { 4, 18, cw - 4, chh - 4 };
+    RECT artArea = { S(4), S(18), cw - S(4), chh - S(4) };
     fillR(dc, artArea, theme::LED_BG);
     if (g_art.valid()) {
         g_art.drawFit(dc, artArea.left + 1, artArea.top + 1,
@@ -2762,10 +2786,10 @@ static void drawArt(HDC target) {
     } else {
         int acx = (artArea.left + artArea.right) / 2;
         int acy = (artArea.top + artArea.bottom) / 2;
-        drawFangs(dc, acx - 13, acy - 22);
+        drawFangs(dc, acx - S(13), acy - S(22));
         SelectObject(dc, g.fSmall);
         SetTextColor(dc, theme::TEXT_DIM);
-        RECT hint = { artArea.left, acy + 2, artArea.right, acy + 16 };
+        RECT hint = { artArea.left, acy + S(2), artArea.right, acy + S(16) };
         DrawTextW(dc, L"no cover art", -1, &hint,
                   DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
@@ -2785,7 +2809,7 @@ static LRESULT CALLBACK ArtProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_NCHITTEST: {
         POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         ScreenToClient(hwnd, &pt);
-        if (pt.y < 14) return HTCAPTION; // drag by the title strip
+        if (pt.y < S(14)) return HTCAPTION; // drag by the title strip
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
     case WM_NCLBUTTONDBLCLK:
@@ -2828,16 +2852,16 @@ static Skin* skinAt(int i) {
     return nullptr;
 }
 static RECT skinRowRect(int i) {
-    int y = SKN_LIST_Y + i * SKN_ROW_H;
-    return { 6, y, SKNW - 6, y + SKN_ROW_H - 1 };
+    int y = S(SKN_LIST_Y) + i * S(SKN_ROW_H);
+    return { S(6), y, S(SKNW) - S(6), y + S(SKN_ROW_H) - 1 };
 }
 static RECT swatchRect(int i) {  // i in 0..SC_COUNT-1, two columns of seven
     int col = i / 7, row = i % 7;
-    int x = 8 + col * 148, y = SKN_GRID_Y + row * 24;
-    return { x, y, x + 30, y + 18 };
+    int x = S(8) + col * S(148), y = S(SKN_GRID_Y) + row * S(24);
+    return { x, y, x + S(30), y + S(18) };
 }
-static RECT skinSaveRect()   { return { 8,       SKN_BTN_Y, 104, SKN_BTN_Y + 20 }; }
-static RECT skinRevertRect() { return { 112,     SKN_BTN_Y, 208, SKN_BTN_Y + 20 }; }
+static RECT skinSaveRect()   { return { S(8),   S(SKN_BTN_Y), S(104), S(SKN_BTN_Y) + S(20) }; }
+static RECT skinRevertRect() { return { S(112), S(SKN_BTN_Y), S(208), S(SKN_BTN_Y) + S(20) }; }
 
 static COLORREF parseRGB(const std::wstring& t, COLORREF def) {
     if (t.size() < 6) return def;
@@ -2947,20 +2971,20 @@ static void paintSkins(HDC target) {
     fillGrad(dc, cr, theme::mix(theme::BG, RGB(30, 8, 10), 0.35), theme::BG);
 
     // title strip
-    RECT title = { 0, 0, cw, 14 };
+    RECT title = { 0, 0, cw, S(14) };
     fillGrad(dc, title, theme::mix(theme::PANEL2, RGB(255, 255, 255), 0.06), theme::PANEL);
     RECT thi = { 0, 0, cw, 1 };
     fillR(dc, thi, theme::mix(theme::PANEL2, RGB(255, 255, 255), 0.14));
-    RECT tline = { 0, 14, cw, 15 };
+    RECT tline = { 0, S(14), cw, S(14) + 1 };
     fillR(dc, tline, theme::RED_DIM);
     SelectObject(dc, g.fSmall);
     SetTextColor(dc, theme::RED_HI);
-    RECT tt = title; tt.left = 4;
+    RECT tt = title; tt.left = S(4);
     DrawTextW(dc, L"MEQUAVAMP SKINS", -1, &tt, DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT);
 
     // --- skin list ---
     SetTextColor(dc, theme::TEXT_DIM);
-    RECT lab = { 8, 16, cw - 8, 27 };
+    RECT lab = { S(8), S(16), cw - S(8), S(27) };
     DrawTextW(dc, L"SKINS — click to apply", -1, &lab, DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT);
     int total = skinsTotal();
     for (int i = 0; i < total && i < SKN_LIST_MAX; i++) {
@@ -2975,24 +2999,24 @@ static void paintSkins(HDC target) {
         }
         SelectObject(dc, g.fUi);
         SetTextColor(dc, selected ? theme::RED_HI : theme::TEXT);
-        RECT nm = rr; nm.left += 6; nm.right -= 66;
+        RECT nm = rr; nm.left += S(6); nm.right -= S(66);
         DrawTextW(dc, sk->name.c_str(), -1, &nm, DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
         COLORREF dots[4] = { sk->c[SC_BG], sk->c[SC_RED], sk->c[SC_RED_HI], sk->c[SC_EMBER] };
         int dy = (rr.top + rr.bottom) / 2;
         for (int d = 0; d < 4; d++) {
-            int dx = rr.right - 58 + d * 14;
+            int dx = rr.right - S(58) + d * S(14);
             HBRUSH ob = (HBRUSH)SelectObject(dc, brushFor(dots[d]));
             HPEN op = (HPEN)SelectObject(dc, GetStockObject(NULL_PEN));
-            Ellipse(dc, dx, dy - 5, dx + 10, dy + 5);
+            Ellipse(dc, dx, dy - S(5), dx + S(10), dy + S(5));
             SelectObject(dc, op); SelectObject(dc, ob);
         }
     }
 
     // --- color grid ---
-    RECT div = { 4, SKN_GRID_Y - 16, cw - 4, SKN_GRID_Y - 15 };
+    RECT div = { S(4), S(SKN_GRID_Y) - S(16), cw - S(4), S(SKN_GRID_Y) - S(15) };
     fillR(dc, div, theme::RED_DIM);
     SetTextColor(dc, theme::TEXT_DIM);
-    RECT clab = { 8, SKN_GRID_Y - 14, cw - 8, SKN_GRID_Y - 3 };
+    RECT clab = { S(8), S(SKN_GRID_Y) - S(14), cw - S(8), S(SKN_GRID_Y) - S(3) };
     DrawTextW(dc, L"COLORS — click a swatch to edit", -1, &clab, DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT);
     for (int i = 0; i < SC_COUNT; i++) {
         RECT box = swatchRect(i);
@@ -3002,7 +3026,7 @@ static void paintSkins(HDC target) {
         FrameRect(dc, &box, brushFor(theme::PANEL2));
         SelectObject(dc, g.fTiny);
         SetTextColor(dc, theme::TEXT_DIM);
-        RECT lr = { box.right + 5, box.top, box.right + 104, box.bottom };
+        RECT lr = { box.right + S(5), box.top, box.right + S(104), box.bottom };
         DrawTextW(dc, skinColorLabel[i], -1, &lr, DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT);
     }
 
@@ -3035,7 +3059,7 @@ static LRESULT CALLBACK SkinsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_NCHITTEST: {
         POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         ScreenToClient(hwnd, &pt);
-        if (pt.y < 14) return HTCAPTION;  // drag by the title strip
+        if (pt.y < S(14)) return HTCAPTION;  // drag by the title strip
         return HTCLIENT;
     }
     case WM_NCLBUTTONDBLCLK:
@@ -3962,7 +3986,7 @@ static LRESULT CALLBACK AceProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             std::wstring line = baseNameNoExt(u8tow(t.file.c_str()));
             if (t.duration > 0) line += L"  ·  " + fmtTime(t.duration);
             if (t.bpm > 0) { wchar_t b[16]; swprintf(b, 16, L" · %dbpm", t.bpm); line += b; }
-            if (t.seed >= 0) { wchar_t b[24]; swprintf(b, 24, L" · seed %d", t.seed); line += b; }
+            if (t.seed >= 0) { wchar_t b[32]; swprintf(b, 32, L" · seed %lld", t.seed); line += b; }
             SetBkMode(dc, TRANSPARENT);
             SetTextColor(dc, i == g_aceSel ? theme::TEXT : theme::TEXT_DIM);
             DrawTextW(dc, line.c_str(), -1, &rr,
@@ -3995,7 +4019,7 @@ static void toggleStudio() {
         if (g.aceVisible) {
             ace::ensureDirs();
             acePlaceEdits();
-            SetWindowPos(g.hAce, nullptr, g.aceX, g.aceY, ACEW, ACEH, SWP_NOZORDER | SWP_NOACTIVATE);
+            SetWindowPos(g.hAce, nullptr, g.aceX, g.aceY, S(ACEW), S(ACEH), SWP_NOZORDER | SWP_NOACTIVATE);
             ShowWindow(g.hAce, SW_SHOW);
             SetTimer(g.hAce, 1, 500, nullptr);
             ace::startWorker(nullptr);  // warm the worker while the user types
@@ -4007,6 +4031,63 @@ static void toggleStudio() {
     dockFollowAll();
     saveSettings();
     InvalidateRect(g.hPlayer, nullptr, FALSE);
+}
+
+// ---------------------------------------------------------------------
+// UI scale modes: 1x / 2x / 3x for every satellite window (the player
+// itself stays 1x — its fonts are the separate pf* set).
+// ---------------------------------------------------------------------
+static void resizeSatellites() {
+    RECT r;
+    int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
+    auto fit = [&](RECT& rr, int w, int h) {
+        if (rr.left + w > sw - 4) rr.left = sw - 4 - w;
+        if (rr.left < 4) rr.left = 4;
+        if (rr.top + h > sh - 4) rr.top = sh - 4 - h;
+        if (rr.top < 4) rr.top = 4;
+    };
+    if (g.hList && IsWindow(g.hList)) {
+        GetWindowRect(g.hList, &r); fit(r, S(g.listW), S(g.listH));
+        SetWindowPos(g.hList, nullptr, r.left, r.top, S(g.listW), S(g.listH), SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    if (g.hViz && IsWindow(g.hViz)) {
+        GetWindowRect(g.hViz, &r); fit(r, S(VIZ_CW), S(VIZ_CH));
+        SetWindowPos(g.hViz, nullptr, r.left, r.top, S(VIZ_CW), S(VIZ_CH), SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    if (g.hEq && IsWindow(g.hEq)) {
+        GetWindowRect(g.hEq, &r); fit(r, S(EQW), S(EQH));
+        SetWindowPos(g.hEq, nullptr, r.left, r.top, S(EQW), S(EQH), SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    if (g.hArt && IsWindow(g.hArt)) {
+        GetWindowRect(g.hArt, &r); fit(r, S(ARTW), S(ATH));
+        SetWindowPos(g.hArt, nullptr, r.left, r.top, S(ARTW), S(ATH), SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    if (g.hSkins && IsWindow(g.hSkins)) {
+        GetWindowRect(g.hSkins, &r); fit(r, S(SKNW), S(SKNH));
+        SetWindowPos(g.hSkins, nullptr, r.left, r.top, S(SKNW), S(SKNH), SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    if (g.hAce && IsWindow(g.hAce)) {
+        GetWindowRect(g.hAce, &r); fit(r, S(ACEW), S(ACEH));
+        SetWindowPos(g.hAce, nullptr, r.left, r.top, S(ACEW), S(ACEH), SWP_NOZORDER | SWP_NOACTIVATE);
+        acePlaceEdits();  // reposition the studio's EDIT children
+    }
+    dockFollowAll();
+}
+
+static void cycleUiScale() {
+    g_uiScale = (g_uiScale % 3) + 1;   // 1 -> 2 -> 3 -> 1
+    recreateScaledFonts();
+    // EDIT controls keep the font they were given at creation — re-point them
+    if (g_hAceCap) SendMessageW(g_hAceCap, WM_SETFONT, (WPARAM)g.fUi, TRUE);
+    if (g_hAceLrc) SendMessageW(g_hAceLrc, WM_SETFONT, (WPARAM)g.fUi, TRUE);
+    resizeSatellites();
+    saveSettings();
+    if (g.hList) InvalidateRect(g.hList, nullptr, FALSE);
+    if (g.hViz) InvalidateRect(g.hViz, nullptr, FALSE);
+    if (g.hEq) InvalidateRect(g.hEq, nullptr, FALSE);
+    if (g.hArt) InvalidateRect(g.hArt, nullptr, FALSE);
+    if (g.hSkins) InvalidateRect(g.hSkins, nullptr, FALSE);
+    if (g.hAce) InvalidateRect(g.hAce, nullptr, FALSE);
 }
 
 // ---------------------------------------------------------------------
@@ -4107,41 +4188,41 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
 
     g.hList = CreateWindowExW(0, L"MqvList", L"MEQUAVAMP Playlist",
         WS_POPUP,
-        g.listX, g.listY, g.listW, g.listH, nullptr, nullptr, hInst, nullptr);
+        g.listX, g.listY, S(g.listW), S(g.listH), nullptr, nullptr, hInst, nullptr);
 
     g.hViz = CreateWindowExW(0, L"MqvViz", L"MEQUAVAMP Visualizer",
         WS_POPUP,
-        g.vizX, g.vizY, VIZ_CW, VIZ_CH, nullptr, nullptr, hInst, nullptr);
+        g.vizX, g.vizY, S(VIZ_CW), S(VIZ_CH), nullptr, nullptr, hInst, nullptr);
 
     g.hEq = CreateWindowExW(0, L"MqvEq", L"MEQUAVAMP Equalizer",
         WS_POPUP | WS_MINIMIZEBOX,
-        g.eqX, g.eqY, EQW, EQH, nullptr, nullptr, hInst, nullptr);
+        g.eqX, g.eqY, S(EQW), S(EQH), nullptr, nullptr, hInst, nullptr);
 
     g.hArt = CreateWindowExW(0, L"MqvArt", L"MEQUAVAMP Album Art",
         WS_POPUP | WS_MINIMIZEBOX,
-        g.artX, g.artY, ARTW, ATH, nullptr, nullptr, hInst, nullptr);
+        g.artX, g.artY, S(ARTW), S(ATH), nullptr, nullptr, hInst, nullptr);
 
     {   // keep the editor fully on-screen regardless of saved pos / screen size
         int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
-        if (g.skinX + SKNW > sw - 8) g.skinX = sw - SKNW - 8;
+        if (g.skinX + S(SKNW) > sw - 8) g.skinX = sw - S(SKNW) - 8;
         if (g.skinX < 8) g.skinX = 8;
-        if (g.skinY + SKNH > sh - 8) g.skinY = sh - SKNH - 8;
+        if (g.skinY + S(SKNH) > sh - 8) g.skinY = sh - S(SKNH) - 8;
         if (g.skinY < 8) g.skinY = 8;
     }
     g.hSkins = CreateWindowExW(0, L"MqvSkins", L"MEQUAVAMP Skins",
         WS_POPUP | WS_MINIMIZEBOX,
-        g.skinX, g.skinY, SKNW, SKNH, nullptr, nullptr, hInst, nullptr);
+        g.skinX, g.skinY, S(SKNW), S(SKNH), nullptr, nullptr, hInst, nullptr);
 
     {   // studio: keep fully on-screen like the skins editor
         int sw2 = GetSystemMetrics(SM_CXSCREEN), sh2 = GetSystemMetrics(SM_CYSCREEN);
-        if (g.aceX + ACEW > sw2 - 8) g.aceX = sw2 - ACEW - 8;
+        if (g.aceX + S(ACEW) > sw2 - 8) g.aceX = sw2 - S(ACEW) - 8;
         if (g.aceX < 8) g.aceX = 8;
-        if (g.aceY + ACEH > sh2 - 8) g.aceY = sh2 - ACEH - 8;
+        if (g.aceY + S(ACEH) > sh2 - 8) g.aceY = sh2 - S(ACEH) - 8;
         if (g.aceY < 8) g.aceY = 8;
     }
     g.hAce = CreateWindowExW(0, L"MqvAce", L"MEQUAVAMP AceStep Studio",
         WS_POPUP | WS_MINIMIZEBOX | WS_CLIPCHILDREN,  // CLIPCHILDREN: EDIT kids survive the parent's full-client paint
-        g.aceX, g.aceY, ACEW, ACEH, nullptr, nullptr, hInst, nullptr);
+        g.aceX, g.aceY, S(ACEW), S(ACEH), nullptr, nullptr, hInst, nullptr);
 
     plLoadFrom(g.plPath);
     updateListCaption();
