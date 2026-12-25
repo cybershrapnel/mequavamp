@@ -113,6 +113,33 @@ Each `list` track is `{index, playing, path, display, dur}` — plus `title`,
 - `fixtag` rewrites a file's ID3v2.3 tags. **MP3 only.** Omitted fields keep
   their current values, and embedded album art is preserved automatically.
 
+### Music generation (ACE-Step)
+
+The player embeds [ACE-Step 1.5](https://github.com/ACE-Music/ACE-Step-1.5)
+generation. A hidden Python worker (`ace\worker.py`, spawned from the ACE-Step
+venv) processes a file-based job queue; the player bridges it via
+`src/ace.cpp`. Models live in a **pickable folder** (ini `AceModels`,
+Studio's FOLDER button; default `J:\AceStep\models`).
+
+| Command | Params | Result fields |
+|---|---|---|
+| `gen` | `caption`, `lyrics`, `instrumental` (bool), `tier` ("fast"=2B turbo / "quality"=4B XL turbo), `dit`/`lm` (explicit model names), `thinking` (bool, default true), `bpm`, `duration` (s), `keyscale`, `steps`, `batch` (1-8), `seed` (-1 random), `guidance`, `shift`, `format` ("wav" default), `offload` ("auto"/"on"/"off"), `quant` | `id`, `state:"queued"` |
+| `genstatus` | — | `worker{alive,state,pct,desc,msg,vram_mb,dit,lm}`, `pending`, `takes[]` (`{id,file,seed,bpm,duration,keyscale,tier,secs}` newest-first) |
+| `genadd` | `id` | `added`, `first` (playlist index), `count`, `file` |
+
+Worker states: `loading` (importing/boot), `loading`+desc (model load),
+`generating` (pct 0-100 + desc), `idle`, `error`. `status.json` in
+`%APPDATA%\Mequavamp\ace` mirrors this for direct reading. Generated files
+land in the outputs dir (ini `AceOut`, default `J:\AceStep\outputs`) as
+**32-bit-float 48 kHz WAV** — the player decodes those natively.
+
+### Player + web control
+
+| Command | Params | Result fields |
+|---|---|---|
+| `state` | — | `status{...}` + `list{tracks[]...}` combined (what the web deck polls) |
+| `web` | `on` (bool), `lib` (bool), `gen` (bool), `port` (int), `host` (str) | `running`, `port`, `lib`, `gen` |
+
 ## Examples
 
 **Sort by artist, then list everything with tags** (one batched file):
@@ -132,6 +159,44 @@ Each `list` track is `{index, playing, path, display, dur}` — plus `title`,
 ```json
 {"cmd":"build","random":{"count":10}}
 ```
+
+**Generate a track, then add it to the playlist when it's done:**
+```json
+{"cmd":"gen","caption":"gothic vampire waltz, pipe organ and strings","tier":"fast","instrumental":true,"duration":30}
+```
+```json
+{"cmd":"genstatus"}
+```
+```json
+{"cmd":"genadd","id":"job20261225-003743-1"}
+```
+
+**Turn the web deck on for the LAN:**
+```json
+{"cmd":"web","on":true,"host":"0.0.0.0"}
+```
+
+## Web server & deck
+
+An optional embedded HTTP server (`src/web.cpp`) serves a vampire-themed
+single-page deck plus JSON APIs. Toggle from the player menu
+(**Web server / serve library / serve generator**) or the `web` command.
+
+- **Default**: `http://127.0.0.1:8181` — loopback only. ini keys: `WebOn`,
+  `WebPort`, `WebHost` (`0.0.0.0` for LAN — no auth, so only do that on
+  trusted networks), `WebLib`, `WebGen`.
+- **Endpoints**: `GET /` (deck UI), `GET /api/state`, `GET /api/list`,
+  `POST /api/cmd` (any agent command as the JSON body), `GET /api/gen/status`,
+  `GET /api/audio?path=<file>` (streaming with HTTP Range).
+- **Gating**: `gen`/`genstatus`/`genadd` require the generator toggle; every
+  other command requires the library toggle; otherwise `403`.
+- **Audio security**: `/api/audio` serves only files that are in the current
+  playlist or under the ACE-Step outputs dir — anything else is `403`.
+- **Browser compatibility**: ACE-Step writes 32-bit-float WAV, which browsers
+  handle unreliably in `<audio>`; the server transcodes float WAV to PCM16 on
+  the fly (mp3/PCM stream untouched). Range requests work on both paths.
+- Every API call runs through the same agent file protocol above, so the web
+  deck and external agents are interchangeable clients.
 
 ## Notes for agent authors
 
