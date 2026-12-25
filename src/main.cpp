@@ -873,15 +873,15 @@ static void loadSettings() {
     if (g_uiScale < 1) g_uiScale = 1;
     if (g_uiScale > 3) g_uiScale = 3;
     g_magnets = iniGet(L"Magnets", 1) != 0;
-    g.startX = sw - PW - 40;
-    g.startY = sh - PH - 120;
+    g.startX = sw - S(PW) - 40;
+    g.startY = sh - S(PH) - 120;
     g.listX = g.startX - S(320);
     g.listY = g.startY - S(60);
     g.listW = 300;
     g.listH = 300;
     g.vizX = g.startX;
     g.vizY = g.startY - S(92);
-    g.eqX = g.startX + PW + 12;
+    g.eqX = g.startX + S(PW) + 12;
     g.eqY = g.startY;
     g.artX = g.eqX + S(EQW) + 12;
     g.artY = g.startY;
@@ -905,6 +905,11 @@ static void loadSettings() {
 
     int px = iniGet(L"PX", INT_MIN), py = iniGet(L"PY", INT_MIN);
     if (px != INT_MIN && py != INT_MIN) { g.startX = px; g.startY = py; }
+    // keep the (larger at 2x/3x) player fully on screen
+    if (g.startX + S(PW) > sw - 4) g.startX = sw - 4 - S(PW);
+    if (g.startX < 4) g.startX = 4;
+    if (g.startY + S(PH) > sh - 4) g.startY = sh - 4 - S(PH);
+    if (g.startY < 4) g.startY = 4;
     int lx = iniGet(L"LX", INT_MIN), ly = iniGet(L"LY", INT_MIN);
     int lw = iniGet(L"LW", INT_MIN), lh = iniGet(L"LH", INT_MIN);
     if (lx != INT_MIN && ly != INT_MIN) {
@@ -989,9 +994,9 @@ struct Layout {
 
 static Layout computeLayout() {
     Layout L;
-    L.title = { 0, 0, PW, 15 };
-    int bw = 22, bh = 12, by = 1, gap = 1;   // 8 title buttons must fit beside the wordmark
-    L.bVz = { PW - 4 - bw, by, PW - 4, by + bh };
+    L.title = { 0, 0, S(PW), S(15) };
+    int bw = S(22), bh = S(12), by = S(1), gap = S(1);   // 8 title buttons must fit beside the wordmark
+    L.bVz = { S(PW) - S(4) - bw, by, S(PW) - S(4), by + bh };
     L.bPl = { L.bVz.left - gap - bw, by, L.bVz.left - gap, by + bh };
     L.bEq = { L.bPl.left - gap - bw, by, L.bPl.left - gap, by + bh };
     L.bAa = { L.bEq.left - gap - bw, by, L.bEq.left - gap, by + bh };
@@ -999,19 +1004,19 @@ static Layout computeLayout() {
     L.bMag = { L.bSkn.left - gap - bw, by, L.bSkn.left - gap, by + bh };
     L.bGen = { L.bMag.left - gap - bw, by, L.bMag.left - gap, by + bh };
     L.bSize = { L.bGen.left - gap - bw, by, L.bGen.left - gap, by + bh };
-    L.track = { 4, 17, PW - 4, 31 };
-    L.bPrev = { 4, 33, 22, 49 };
-    L.bPlay = { 24, 33, 42, 49 };
-    L.bPause = { 44, 33, 62, 49 };
-    L.bStop = { 64, 33, 82, 49 };
-    L.bNext = { 84, 33, 102, 49 };
-    L.bShuf = { 106, 33, 124, 49 };
-    L.bRep = { 126, 33, 144, 49 };
-    L.timeR = { 148, 34, PW - 4, 48 };
-    L.seek = { 4, 52, PW - 4, 61 };
-    L.vol = { 20, 65, 140, 73 };
-    L.info = { 146, 63, PW - 4, 75 };
-    L.stateR = { 196, 80, PW - 4, 92 };
+    L.track = { S(4), S(17), S(PW) - S(4), S(31) };
+    L.bPrev = { S(4), S(33), S(22), S(49) };
+    L.bPlay = { S(24), S(33), S(42), S(49) };
+    L.bPause = { S(44), S(33), S(62), S(49) };
+    L.bStop = { S(64), S(33), S(82), S(49) };
+    L.bNext = { S(84), S(33), S(102), S(49) };
+    L.bShuf = { S(106), S(33), S(124), S(49) };
+    L.bRep = { S(126), S(33), S(144), S(49) };
+    L.timeR = { S(148), S(34), S(PW) - S(4), S(48) };
+    L.seek = { S(4), S(52), S(PW) - S(4), S(61) };
+    L.vol = { S(20), S(65), S(140), S(73) };
+    L.info = { S(146), S(63), S(PW) - S(4), S(75) };
+    L.stateR = { S(196), S(80), S(PW) - S(4), S(92) };
     return L;
 }
 
@@ -1115,39 +1120,39 @@ static void drawTransport(HDC dc, RECT r, int kind, bool hov, bool prs, bool act
           prs ? theme::mix(theme::PANEL, RGB(0, 0, 0), 0.4) : theme::mix(theme::PANEL2, RGB(255, 255, 255), 0.10),
           prs ? theme::mix(theme::PANEL, RGB(0, 0, 0), 0.6) : theme::mix(theme::PANEL, RGB(0, 0, 0), 0.45));
     int cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2;
-    if (prs) { cx += 0; cy += 1; }
+    if (prs) { cx += 0; cy += S(1); }
     COLORREF col = active ? theme::RED_HI
                         : (hov ? theme::mix(theme::RED, RGB(255, 255, 255), 0.35) : theme::RED);
     if (prs) col = theme::mix(col, RGB(0, 0, 0), 0.3);
     POINT p[4];
     switch (kind) {
     case W_PLAY:
-        p[0] = { cx - 3, cy - 5 }; p[1] = { cx - 3, cy + 5 }; p[2] = { cx + 5, cy };
+        p[0] = { cx - S(3), cy - S(5) }; p[1] = { cx - S(3), cy + S(5) }; p[2] = { cx + S(5), cy };
         polyFill(dc, p, 3, col);
         break;
     case W_PAUSE: {
-        RECT a = { cx - 4, cy - 5, cx - 1, cy + 5 };
-        RECT b = { cx + 1, cy - 5, cx + 4, cy + 5 };
+        RECT a = { cx - S(4), cy - S(5), cx - S(1), cy + S(5) };
+        RECT b = { cx + S(1), cy - S(5), cx + S(4), cy + S(5) };
         FillRect(dc, &a, brushFor(col));
         FillRect(dc, &b, brushFor(col));
         break;
     }
     case W_STOP: {
-        RECT a = { cx - 4, cy - 4, cx + 4, cy + 4 };
+        RECT a = { cx - S(4), cy - S(4), cx + S(4), cy + S(4) };
         FillRect(dc, &a, brushFor(col));
         break;
     }
     case W_PREV: { // |<
-        RECT bar = { cx - 8, cy - 5, cx - 6, cy + 5 };
+        RECT bar = { cx - S(8), cy - S(5), cx - S(6), cy + S(5) };
         FillRect(dc, &bar, brushFor(col));
-        p[0] = { cx + 2, cy - 5 }; p[1] = { cx + 2, cy + 5 }; p[2] = { cx - 4, cy };
+        p[0] = { cx + S(2), cy - S(5) }; p[1] = { cx + S(2), cy + S(5) }; p[2] = { cx - S(4), cy };
         polyFill(dc, p, 3, col);
         break;
     }
     case W_NEXT: { // >|
-        p[0] = { cx - 2, cy - 5 }; p[1] = { cx - 2, cy + 5 }; p[2] = { cx + 4, cy };
+        p[0] = { cx - S(2), cy - S(5) }; p[1] = { cx - S(2), cy + S(5) }; p[2] = { cx + S(4), cy };
         polyFill(dc, p, 3, col);
-        RECT bar = { cx + 6, cy - 5, cx + 8, cy + 5 };
+        RECT bar = { cx + S(6), cy - S(5), cx + S(8), cy + S(5) };
         FillRect(dc, &bar, brushFor(col));
         break;
     }
@@ -1171,18 +1176,18 @@ static void drawToggleGlyph(HDC dc, RECT r, int kind, bool on, bool hov, bool pr
         // crossing arrows
         HPEN pen = CreatePen(PS_SOLID, 1, col);
         HPEN old = (HPEN)SelectObject(dc, pen);
-        MoveToEx(dc, cx - 6, cy + 3, nullptr); LineTo(dc, cx + 3, cy - 3);
-        MoveToEx(dc, cx - 6, cy - 3, nullptr); LineTo(dc, cx + 3, cy + 3);
+        MoveToEx(dc, cx - S(6), cy + S(3), nullptr); LineTo(dc, cx + S(3), cy - S(3));
+        MoveToEx(dc, cx - S(6), cy - S(3), nullptr); LineTo(dc, cx + S(3), cy + S(3));
         SelectObject(dc, old);
         DeleteObject(pen);
-        p[0] = { cx + 7, cy - 3 }; p[1] = { cx + 2, cy - 5 }; p[2] = { cx + 2, cy - 1 };
+        p[0] = { cx + S(7), cy - S(3) }; p[1] = { cx + S(2), cy - S(5) }; p[2] = { cx + S(2), cy - S(1) };
         polyFill(dc, p, 3, col);
-        p[0] = { cx + 7, cy + 3 }; p[1] = { cx + 2, cy + 1 }; p[2] = { cx + 2, cy + 5 };
+        p[0] = { cx + S(7), cy + S(3) }; p[1] = { cx + S(2), cy + S(1) }; p[2] = { cx + S(2), cy + S(5) };
         polyFill(dc, p, 3, col);
     } else {
         // loop arrow: ~300-degree arc + head at the top-right gap
-        arcLine(dc, cx, cy, 5, 80, -210, col);
-        p[0] = { cx + 6, cy - 1 }; p[1] = { cx + 1, cy - 5 }; p[2] = { cx + 1, cy + 1 };
+        arcLine(dc, cx, cy, S(5), 80, -210, col);
+        p[0] = { cx + S(6), cy - S(1) }; p[1] = { cx + S(1), cy - S(5) }; p[2] = { cx + S(1), cy + S(1) };
         polyFill(dc, p, 3, col);
     }
 }
@@ -1215,41 +1220,41 @@ static void drawBar(HDC dc, RECT r, double frac, bool isSeek) {
                                 : theme::mix(theme::RED_DIM, theme::RED, 0.55);
             fillR(dc, col1, c);
         }
-        RECT hi = { r.left, r.top, r.left + fw, r.top + 1 };
+        RECT hi = { r.left, r.top, r.left + fw, r.top + S(1) };
         fillR(dc, hi, theme::mix(theme::RED, RGB(255, 255, 255), isSeek ? 0.22 : 0.12));
     }
     int tx = r.left + fw;
-    if (tx > r.right - 3) tx = r.right - 3;
-    RECT th = { tx, r.top - 1, tx + 3, r.bottom + 1 };
+    if (tx > r.right - S(3)) tx = r.right - S(3);
+    RECT th = { tx, r.top - S(1), tx + S(3), r.bottom + S(1) };
     fillR(dc, th, theme::mix(theme::WHITE, theme::RED_HI, 0.3));
     bevel(dc, th, theme::mix(theme::WHITE, theme::RED_HI, 0.55), theme::mix(theme::RED, RGB(0, 0, 0), 0.4));
     FrameRect(dc, &r, brushFor(theme::PANEL2));
 }
 
 static void drawSpeaker(HDC dc, RECT r) {
-    int cx = r.left + 2, cy = (r.top + r.bottom) / 2;
+    int cx = r.left + S(2), cy = (r.top + r.bottom) / 2;
     COLORREF c = theme::TEXT_DIM;
-    RECT box = { cx, cy - 2, cx + 3, cy + 2 };
+    RECT box = { cx, cy - S(2), cx + S(3), cy + S(2) };
     FillRect(dc, &box, brushFor(c));
-    POINT cone[4] = { { cx + 3, cy - 2 }, { cx + 8, cy - 5 }, { cx + 8, cy + 5 }, { cx + 3, cy + 2 } };
+    POINT cone[4] = { { cx + S(3), cy - S(2) }, { cx + S(8), cy - S(5) }, { cx + S(8), cy + S(5) }, { cx + S(3), cy + S(2) } };
     polyFill(dc, cone, 4, c);
-    arcLine(dc, cx + 9, cy, 3, 55, -55, c);
-    arcLine(dc, cx + 9, cy, 6, 50, -50, c);
+    arcLine(dc, cx + S(9), cy, S(3), 55, -55, c);
+    arcLine(dc, cx + S(9), cy, S(6), 50, -50, c);
 }
 
 static void drawFangs(HDC dc, int x, int y) {
-    RECT gum = { x, y, x + 26, y + 4 };
+    RECT gum = { x, y, x + S(26), y + S(4) };
     fillR(dc, gum, theme::GUM);
-    RECT ghi = { x, y, x + 26, y + 1 };
+    RECT ghi = { x, y, x + S(26), y + S(1) };
     fillR(dc, ghi, theme::mix(theme::GUM, RGB(255, 255, 255), 0.12));
     // curved fangs (5-point polygons)
-    POINT f1[5] = { { x + 3, y + 4 }, { x + 11, y + 4 }, { x + 10, y + 8 }, { x + 7, y + 15 }, { x + 4, y + 8 } };
-    POINT f2[5] = { { x + 15, y + 4 }, { x + 23, y + 4 }, { x + 22, y + 8 }, { x + 19, y + 15 }, { x + 16, y + 8 } };
+    POINT f1[5] = { { x + S(3), y + S(4) }, { x + S(11), y + S(4) }, { x + S(10), y + S(8) }, { x + S(7), y + S(15) }, { x + S(4), y + S(8) } };
+    POINT f2[5] = { { x + S(15), y + S(4) }, { x + S(23), y + S(4) }, { x + S(22), y + S(8) }, { x + S(19), y + S(15) }, { x + S(16), y + S(8) } };
     polyFill(dc, f1, 5, theme::FANG);
     polyFill(dc, f2, 5, theme::FANG);
     // subtle shading on the right edge of each fang
-    POINT s1[3] = { { x + 9, y + 5 }, { x + 10, y + 8 }, { x + 7, y + 14 } };
-    POINT s2[3] = { { x + 21, y + 5 }, { x + 22, y + 8 }, { x + 19, y + 14 } };
+    POINT s1[3] = { { x + S(9), y + S(5) }, { x + S(10), y + S(8) }, { x + S(7), y + S(14) } };
+    POINT s2[3] = { { x + S(21), y + S(5) }, { x + S(22), y + S(8) }, { x + S(19), y + S(14) } };
     polyFill(dc, s1, 3, theme::mix(theme::FANG, theme::GUM, 0.35));
     polyFill(dc, s2, 3, theme::mix(theme::FANG, theme::GUM, 0.35));
 }
@@ -1257,10 +1262,10 @@ static void drawFangs(HDC dc, int x, int y) {
 static void drawWordmark(HDC dc, RECT wr) {
     SelectObject(dc, g.fWord);
     SetTextColor(dc, RGB(52, 3, 7));
-    RECT g1 = { wr.left + 2, wr.top + 2, wr.right + 2, wr.bottom + 2 };
+    RECT g1 = { wr.left + S(2), wr.top + S(2), wr.right + S(2), wr.bottom + S(2) };
     DrawTextW(dc, L"MEQUAVAMP", -1, &g1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     SetTextColor(dc, RGB(96, 8, 12));
-    RECT g2 = { wr.left + 1, wr.top + 1, wr.right + 1, wr.bottom + 1 };
+    RECT g2 = { wr.left + S(1), wr.top + S(1), wr.right + S(1), wr.bottom + S(1) };
     DrawTextW(dc, L"MEQUAVAMP", -1, &g2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     SetTextColor(dc, theme::RED_HI);
     DrawTextW(dc, L"MEQUAVAMP", -1, &wr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
@@ -1285,12 +1290,12 @@ static void drawPlayer(HDC target) {
     fillGrad(dc, L.title, theme::mix(theme::PANEL2, RGB(255, 255, 255), 0.06), theme::PANEL);
     RECT thi = { 0, 0, cw, 1 };
     fillR(dc, thi, theme::mix(theme::PANEL2, RGB(255, 255, 255), 0.14));
-    RECT tline = { 0, 15, cw, 16 };
+    RECT tline = { 0, S(15), cw, S(15) + 1 };
     fillR(dc, tline, theme::RED_DIM);
     SelectObject(dc, g.pfSmall);
     SetTextColor(dc, theme::RED_HI);
     RECT tt = L.title;
-    tt.left = 4;
+    tt.left = S(4);
     DrawTextW(dc, L"MEQUAVAMP", -1, &tt, DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT);
     drawTitleBtn(dc, L.bAa, L"ART", g_hover == W_AA, g_press == W_AA, g.artVisible);
     drawTitleBtn(dc, L.bEq, L"EQ", g_hover == W_EQ, g_press == W_EQ, g.eqVisible);
@@ -1305,7 +1310,7 @@ static void drawPlayer(HDC target) {
     }
 
     // ---- track row (marquee) with top inner shadow ----
-    RECT shadow = { 0, 16, cw, 17 };
+    RECT shadow = { 0, S(16), cw, S(16) + 1 };
     fillR(dc, shadow, theme::mix(theme::BG, RGB(0, 0, 0), 0.5));
 
     std::wstring trackText;
@@ -1325,7 +1330,7 @@ static void drawPlayer(HDC target) {
     if (ts.cx <= avail) {
         DrawTextW(dc, trackText.c_str(), -1, &L.track, DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT);
     } else {
-        int period = ts.cx + 60;
+        int period = ts.cx + S(60);
         int off = g_marq % period;
         RECT r1 = L.track;
         r1.left -= off; r1.right -= off;
@@ -1356,9 +1361,9 @@ static void drawPlayer(HDC target) {
     if (g_dragSeek && dur > 0) tstr = fmtTime(g_dragFrac * dur) + L" / " + fmtTime(dur);
     else tstr = fmtTime(pos) + L" / " + fmtTime(dur);
     RECT tr2 = L.timeR;
-    tr2.right -= 5;
+    tr2.right -= S(5);
     SetTextColor(dc, RGB(70, 8, 6));
-    RECT ghost = { tr2.left + 1, tr2.top + 1, tr2.right + 1, tr2.bottom + 1 };
+    RECT ghost = { tr2.left + S(1), tr2.top + S(1), tr2.right + S(1), tr2.bottom + S(1) };
     DrawTextW(dc, tstr.c_str(), -1, &ghost, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
     SetTextColor(dc, theme::LED_TXT);
     DrawTextW(dc, tstr.c_str(), -1, &tr2, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
@@ -1368,7 +1373,7 @@ static void drawPlayer(HDC target) {
     if (dur > 0) sfrac = g_dragSeek ? g_dragFrac : (pos / dur);
     drawBar(dc, L.seek, sfrac, true);
     drawBar(dc, L.vol, g.volume / 100.0, false);
-    drawSpeaker(dc, { 4, 63, 18, 75 });
+    drawSpeaker(dc, { S(4), S(63), S(18), S(75) });
 
     // seek hover preview
     if (g_seekHoverX >= 0 && !g_dragSeek && dur > 0 && g.engine.hasTrack()) {
@@ -1378,10 +1383,10 @@ static void drawPlayer(HDC target) {
             SIZE hs;
             SelectObject(dc, g.pfSmall);
             GetTextExtentPoint32W(dc, ht.c_str(), (int)ht.size(), &hs);
-            int hx = g_seekHoverX - hs.cx / 2 - 4;
-            if (hx < 2) hx = 2;
-            if (hx > cw - hs.cx - 12) hx = cw - hs.cx - 12;
-            RECT hb = { hx, 41, hx + hs.cx + 8, 52 };
+            int hx = g_seekHoverX - hs.cx / 2 - S(4);
+            if (hx < S(2)) hx = S(2);
+            if (hx > cw - hs.cx - S(12)) hx = cw - hs.cx - S(12);
+            RECT hb = { hx, S(41), hx + hs.cx + S(8), S(52) };
             fillR(dc, hb, theme::LED_BG);
             FrameRect(dc, &hb, brushFor(theme::RED_DIM));
             SetTextColor(dc, theme::LED_TXT);
@@ -1409,8 +1414,8 @@ static void drawPlayer(HDC target) {
     DrawTextW(dc, info.c_str(), -1, &L.info, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     // ---- bottom: fangs, wordmark, state ----
-    drawFangs(dc, 6, 82);
-    RECT wr = { 36, 76, 154, 98 };
+    drawFangs(dc, S(6), S(82));
+    RECT wr = { S(36), S(76), S(154), S(98) };
     drawWordmark(dc, wr);
 
     std::wstring state;
@@ -1429,7 +1434,7 @@ static void drawPlayer(HDC target) {
         HBRUSH ob = (HBRUSH)SelectObject(dc, brushFor(sc));
         HPEN op = (HPEN)SelectObject(dc, GetStockObject(NULL_PEN));
         int dy = (L.stateR.top + L.stateR.bottom) / 2;
-        Ellipse(dc, sx - 11, dy - 3, sx - 5, dy + 3);
+        Ellipse(dc, sx - S(11), dy - S(3), sx - S(5), dy + S(3));
         SelectObject(dc, op);
         SelectObject(dc, ob);
     }
@@ -1587,6 +1592,14 @@ static LRESULT CALLBACK PlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SetTimer(hwnd, 2, 130, nullptr); // marquee
         SetTimer(hwnd, 3, 400, nullptr); // agent command poll
         DragAcceptFiles(hwnd, TRUE);
+        return 0;
+
+    case WM_SIZE:
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+
+    case WM_PRINTCLIENT:
+        drawPlayer((HDC)wp);  // offscreen capture (PrintWindow) — z-order independent
         return 0;
 
     case WM_ERASEBKGND:
@@ -4112,6 +4125,10 @@ static void resizeSatellites() {
         if (rr.top + h > sh - 4) rr.top = sh - 4 - h;
         if (rr.top < 4) rr.top = 4;
     };
+    if (g.hPlayer && IsWindow(g.hPlayer)) {
+        GetWindowRect(g.hPlayer, &r); fit(r, S(PW), S(PH));
+        SetWindowPos(g.hPlayer, nullptr, r.left, r.top, S(PW), S(PH), SWP_NOZORDER | SWP_NOACTIVATE);
+    }
     if (g.hList && IsWindow(g.hList)) {
         GetWindowRect(g.hList, &r); fit(r, S(g.listW), S(g.listH));
         SetWindowPos(g.hList, nullptr, r.left, r.top, S(g.listW), S(g.listH), SWP_NOZORDER | SWP_NOACTIVATE);
@@ -4148,6 +4165,7 @@ static void cycleUiScale() {
     if (g_hAceLrc) SendMessageW(g_hAceLrc, WM_SETFONT, (WPARAM)g.fUi, TRUE);
     resizeSatellites();
     saveSettings();
+    if (g.hPlayer) InvalidateRect(g.hPlayer, nullptr, FALSE);
     if (g.hList) InvalidateRect(g.hList, nullptr, FALSE);
     if (g.hViz) InvalidateRect(g.hViz, nullptr, FALSE);
     if (g.hEq) InvalidateRect(g.hEq, nullptr, FALSE);
@@ -4173,7 +4191,9 @@ static HFONT makeFont(int height, const wchar_t* face, int weight, bool italic) 
     return CreateFontIndirectW(&lf);
 }
 
-// Satellite UI fonts live at g_uiScale; the player keeps its own 1x set (pf*).
+// All UI fonts live at g_uiScale — satellite set (f*) AND player set (pf*),
+// plus the LED/wordmark faces. The player window itself is resized by
+// resizeSatellites(); its paint reads computeLayout(), which is S()-based.
 static void recreateScaledFonts() {
     if (g.fUi) DeleteObject(g.fUi);
     if (g.fSmall) DeleteObject(g.fSmall);
@@ -4181,6 +4201,16 @@ static void recreateScaledFonts() {
     g.fUi = makeFont(-12 * g_uiScale, L"Segoe UI", FW_NORMAL, false);
     g.fSmall = makeFont(-10 * g_uiScale, L"Segoe UI", FW_NORMAL, false);
     g.fTiny = makeFont(-9 * g_uiScale, L"Segoe UI", FW_NORMAL, false);
+    if (g.pfUi) DeleteObject(g.pfUi);
+    if (g.pfSmall) DeleteObject(g.pfSmall);
+    if (g.pfTiny) DeleteObject(g.pfTiny);
+    if (g.fLed) DeleteObject(g.fLed);
+    if (g.fWord) DeleteObject(g.fWord);
+    g.pfUi = makeFont(-12 * g_uiScale, L"Segoe UI", FW_NORMAL, false);
+    g.pfSmall = makeFont(-10 * g_uiScale, L"Segoe UI", FW_NORMAL, false);
+    g.pfTiny = makeFont(-9 * g_uiScale, L"Segoe UI", FW_NORMAL, false);
+    g.fLed = makeFont(-11 * g_uiScale, L"Consolas", FW_BOLD, false);
+    g.fWord = makeFont(-16 * g_uiScale, L"Georgia", FW_BOLD, true);
 }
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
@@ -4246,7 +4276,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
 
     g.hPlayer = CreateWindowExW(0, L"MqvPlayer", L"MEQUAVAMP",
         WS_POPUP | WS_MINIMIZEBOX,
-        g.startX, g.startY, PW, PH, nullptr, nullptr, hInst, nullptr);
+        g.startX, g.startY, S(PW), S(PH), nullptr, nullptr, hInst, nullptr);
     if (!g.hPlayer) return 1;
 
     g.noAudio = !g.engine.init(g.hPlayer, WM_MQ_STREAMEND);
