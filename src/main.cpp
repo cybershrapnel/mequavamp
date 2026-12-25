@@ -9,6 +9,8 @@
 #include "json.h"
 #include "ace.h"
 #include "web.h"
+#include "dl.h"
+#include "acecpp.h"
 #include <windowsx.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -152,7 +154,8 @@ static int btnBarH() { return LIST_BTN_H * g_uiScale; }
 // ACE studio state (the worker bridge itself lives in ace.h / ace.cpp)
 // ---------------------------------------------------------------------
 enum { AH_NONE = 0, AH_TF, AH_TQ, AH_THINK, AH_INSTR, AH_DUR, AH_OFF, AH_GEN,
-       AH_FOLDER, AH_ROW0, AH_ADD0 = AH_ROW0 + 6, AH_PLAY0 = AH_ROW0 + 12 };
+       AH_FOLDER, AH_ROW0, AH_ADD0 = AH_ROW0 + 6, AH_PLAY0 = AH_ROW0 + 12,
+       AH_ENGPY = AH_PLAY0 + 6, AH_ENGCPP, AH_SETUP, AH_WFOLDER, AH_WFAST, AH_WQUAL, AH_WCANCEL };
 static int g_aceTier = 0;          // 0 = fast (2B turbo), 1 = quality (4B XL turbo)
 static bool g_aceThink = true;     // use the 5Hz LM (richer results, slower)
 static bool g_aceInstr = false;    // instrumental (no vocals)
@@ -167,6 +170,115 @@ static std::wstring g_aceNote;     // transient one-line note (errors, queued id
 static DWORD g_aceNoteUntil = 0;
 static const wchar_t* ACE_DURS[] = { L"AUTO", L"15", L"30", L"60", L"120", L"300" };
 static const wchar_t* ACE_OFFS[] = { L"AUTO", L"ON", L"OFF" };
+static int g_aceEngine = 0;         // 0 = python worker, 1 = internal C++ engine
+static bool g_aceWizForced = false; // user opened the setup overlay manually
+static bool g_aceMissing = false;   // fast set incomplete (refreshed by the timer)
+
+// --- model download state (wizard thread -> UI via snapshot) ---
+struct DlSnap {
+    bool active = false, ok = false;
+    int pct = 0;
+    long long bytesDone = 0, bytesTotal = 0;
+    std::wstring currentFile, target, err;
+};
+namespace {
+struct DlState {
+    CRITICAL_SECTION cs = {};
+    bool csInit = false;
+    bool active = false, ok = false;
+    int pct = 0;
+    long long bytesDone = 0, bytesTotal = 0;
+    std::wstring currentFile, target, err;
+    HANDLE cancel = nullptr;
+};
+DlState g_dl;
+HANDLE g_dlThread = nullptr;
+}
+
+static void dlLock() {
+    if (!g_dl.csInit) { InitializeCriticalSection(&g_dl.cs); g_dl.csInit = true; }
+    EnterCriticalSection(&g_dl.cs);
+}
+static void dlUnlock() { LeaveCriticalSection(&g_dl.cs); }
+
+static DlSnap dlSnapshot() {
+    DlSnap snap;
+    dlLock();
+    snap.active = g_dl.active; snap.ok = g_dl.ok; snap.pct = g_dl.pct;
+    snap.bytesDone = g_dl.bytesDone; snap.bytesTotal = g_dl.bytesTotal;
+    snap.currentFile = g_dl.currentFile; snap.target = g_dl.target; snap.err = g_dl.err;
+    dlUnlock();
+    return snap;
+}
+
+static bool aceFastSetMissing() {
+    for (auto& c : dl::fastSet())
+        if (!dl::componentPresent(ace::dirModels(), c.name)) return true;
+    return false;
+}
+static bool aceQualitySetMissing() {
+    if (aceFastSetMissing()) return true;
+    for (auto& c : dl::qualityExtra())
+        if (!dl::componentPresent(ace::dirModels(), c.name)) return true;
+    return false;
+}
+
+static DWORD WINAPI dlThreadFn(LPVOID pv) {
+    std::vector<dl::Component>* comps = (std::vector<dl::Component>*)pv;
+    std::wstring modelsDir = ace::dirModels();
+    bool allOk = true;
+    std::wstring lastErr;
+    for (auto& c : *comps) {
+        if (WaitForSingleObject(g_dl.cancel, 0) == WAIT_OBJECT_0) { allOk = false; lastErr = L"cancelled"; break; }
+        std::wstring err;
+        bool ok = dl::downloadComponent(modelsDir, c.name, c.repo, c.subdir, c.files,
+            [&](const dl::CompProgress& cp) {
+                dlLock();
+                g_dl.pct = cp.bytesTotal > 0 ? (int)(cp.bytesDone * 100 / cp.bytesTotal) : 0;
+                g_dl.bytesDone = cp.bytesDone;
+                g_dl.bytesTotal = cp.bytesTotal;
+                g_dl.currentFile = cp.currentFile;
+                dlUnlock();
+            },
+            g_dl.cancel, &err);
+        if (!ok) { allOk = false; lastErr = err; break; }
+    }
+    delete comps;
+    dlLock();
+    g_dl.active = false;
+    g_dl.ok = allOk;
+    g_dl.err = lastErr;
+    if (allOk) g_dl.pct = 100;
+    dlUnlock();
+    if (g.hAce && IsWindow(g.hAce)) InvalidateRect(g.hAce, nullptr, FALSE);
+    return 0;
+}
+
+static bool aceStartDownload(const std::vector<dl::Component>& set, const std::wstring& label) {
+    dlLock();
+    if (g_dl.active) { dlUnlock(); return false; }
+    g_dl.active = true; g_dl.ok = false; g_dl.pct = 0;
+    g_dl.bytesDone = g_dl.bytesTotal = 0;
+    g_dl.currentFile.clear(); g_dl.err.clear(); g_dl.target = label;
+    if (g_dl.cancel) CloseHandle(g_dl.cancel);
+    g_dl.cancel = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    dlUnlock();
+    auto* comps = new std::vector<dl::Component>(set);
+    g_dlThread = CreateThread(nullptr, 0, dlThreadFn, comps, 0, nullptr);
+    if (!g_dlThread) {
+        delete comps;
+        dlLock(); g_dl.active = false; g_dl.err = L"thread create failed"; dlUnlock();
+        return false;
+    }
+    return true;  // handle kept for the shutdown wait
+}
+
+static void aceWizCancelClick() {
+    dlLock();
+    HANDLE ev = g_dl.cancel;
+    dlUnlock();
+    if (ev) SetEvent(ev);
+}
 
 static int* dockSlotFor(HWND hwnd) {
     if (hwnd == g.hList) return &g_dockList;
@@ -855,6 +967,7 @@ static void saveSettings() {
     iniSet(L"AceInstr", g_aceInstr ? 1 : 0);
     iniSet(L"AceOffload", g_aceOffIdx);
     iniSet(L"AceDur", g_aceDurIdx);
+    iniSet(L"AceEngine", g_aceEngine);
     if (g.hAce && IsWindow(g.hAce)) {
         RECT r; GetWindowRect(g.hAce, &r);
         g.aceX = r.left; g.aceY = r.top;
@@ -942,6 +1055,8 @@ static void loadSettings() {
     g_aceInstr = iniGet(L"AceInstr", 0) != 0;
     g_aceOffIdx = iniGet(L"AceOffload", 0);
     g_aceDurIdx = iniGet(L"AceDur", 0);
+    g_aceEngine = iniGet(L"AceEngine", 0);
+    if (g_aceEngine != 1) g_aceEngine = 0;
     if (g_aceTier < 0) g_aceTier = 0;
     if (g_aceTier > 1) g_aceTier = 1;
     if (g_aceOffIdx < 0 || g_aceOffIdx > 2) g_aceOffIdx = 0;
@@ -3579,6 +3694,71 @@ static mj::Ptr cmdState(const mj::Ptr& cmd) {
     return r;
 }
 
+// ---- AceStep engine mode + first-run model setup ----
+static mj::Ptr cmdAimode(const mj::Ptr& cmd) {
+    std::string e = cmd->getS("engine");
+    if (e == "python") g_aceEngine = 0;
+    else if (e == "internal" || e == "cpp" || e == "c++") g_aceEngine = 1;
+    else return errR("engine must be 'python' or 'internal'");
+    saveSettings();
+    auto r = okR();
+    r->set("engine", mj::string(g_aceEngine ? "internal" : "python"));
+    r->set("available", mj::boolean(acecpp::available()));
+    r->set("backend", mj::string(acecpp::backend()));
+    return r;
+}
+
+static mj::Ptr cmdAcesetup(const mj::Ptr& cmd) {
+    auto r = okR();
+    if (cmd->find("folder")) {
+        std::wstring f = u8tow(cmd->getS("folder").c_str());
+        if (f.empty()) return errR("folder must be a path");
+        ace::setDirs(std::wstring(), f, std::wstring());
+        iniSetStr(L"AceModels", f);
+        ace::stopWorker();  // next generate loads from the new folder
+        g_aceMissing = aceFastSetMissing();
+        r->set("models", mj::string(wtou8(f).c_str()));
+    }
+    if (cmd->find("component")) {
+        std::wstring wn = u8tow(cmd->getS("component").c_str());
+        std::vector<dl::Component> all(dl::fastSet());
+        all.insert(all.end(), dl::qualityExtra().begin(), dl::qualityExtra().end());
+        all.insert(all.end(), dl::optionalLMs().begin(), dl::optionalLMs().end());
+        const dl::Component* found = nullptr;
+        for (auto& c : all) if (c.name == wn) { found = &c; break; }
+        if (!found) return errR("unknown component: " + cmd->getS("component"));
+        std::vector<dl::Component> one;
+        one.push_back(*found);
+        if (!aceStartDownload(one, wn)) return errR("download already running");
+        r->set("started", mj::string(wtou8(wn.c_str())));
+    } else if (cmd->find("set")) {
+        std::string set = cmd->getS("set");
+        std::vector<dl::Component> comps(dl::fastSet());
+        if (set == "fast") {
+            // fast set only — already the default contents
+        } else if (set == "quality" || set == "all") {
+            comps.insert(comps.end(), dl::qualityExtra().begin(), dl::qualityExtra().end());
+        } else {
+            return errR("set must be 'fast', 'quality' or 'all'");
+        }
+        if (!aceStartDownload(comps, u8tow(set.c_str())))
+            return errR("download already running");
+        r->set("started", mj::string(set));
+    }
+    // status block (always present; acesetup with no action params is a pure query)
+    DlSnap ds = dlSnapshot();
+    r->set("active", mj::boolean(ds.active));
+    r->set("done", mj::boolean(ds.ok));
+    r->set("pct", mj::number(ds.pct));
+    r->set("bytesDone", mj::number((double)ds.bytesDone));
+    r->set("bytesTotal", mj::number((double)ds.bytesTotal));
+    r->set("current", mj::string(wtou8(ds.currentFile).c_str()));
+    if (!ds.err.empty()) r->set("error", mj::string(wtou8(ds.err).c_str()));
+    r->set("modelsMissing", mj::boolean(aceFastSetMissing()));
+    r->set("engine", mj::string(g_aceEngine ? "internal" : "python"));
+    return r;
+}
+
 static mj::Ptr agentExec(const mj::Ptr& cmd) {
     if (!cmd || !cmd->isObj()) return errR("command must be a JSON object");
     std::string c = cmd->getS("cmd");
@@ -3633,6 +3813,8 @@ static mj::Ptr agentExec(const mj::Ptr& cmd) {
     if (c == "genadd")    return cmdGenAdd(cmd);
     if (c == "web")       return cmdWeb(cmd);
     if (c == "state")     return cmdState(cmd);
+    if (c == "aimode")    return cmdAimode(cmd);
+    if (c == "acesetup")  return cmdAcesetup(cmd);
     if (c == "remove" || c == "rm" || c == "del" || c == "delete") return cmdRemove(cmd);
     if (c == "sort")   return cmdSort(cmd);
     if (c == "build")  return cmdBuild(cmd);
@@ -3692,6 +3874,8 @@ static void agentPoll() {
 struct AceRects {
     RECT tierFast, tierQual, think, instr, durBtn, offBtn, gen, folder;
     RECT prog, statusLine, takesLbl, modelsTxt, ledTxt;
+    RECT engPy, engCpp, setupBtn;
+    RECT wizStatus, wizNote, wizProg, wizFolder, wizFast, wizQual, wizCancel;
     RECT row[6], rowAdd[6], rowPlay[6];
 };
 
@@ -3708,7 +3892,17 @@ static void aceRects(AceRects& R) {
     R.statusLine = { S(8),   S(254), S(462), S(268) };
     R.takesLbl   = { S(8),   S(272), S(462), S(284) };
     R.folder     = { S(8),   S(410), S(76),  S(428) };
-    R.modelsTxt  = { S(82),  S(410), S(462), S(428) };
+    R.engPy      = { S(82),  S(410), S(136), S(428) };
+    R.engCpp     = { S(140), S(410), S(190), S(428) };
+    R.setupBtn   = { S(194), S(410), S(252), S(428) };
+    R.modelsTxt  = { S(258), S(410), S(462), S(428) };
+    R.wizStatus  = { S(12),  S(44),  S(458), S(60) };
+    R.wizFolder  = { S(12),  S(66),  S(112), S(86) };
+    R.wizFast    = { S(120), S(66),  S(244), S(86) };
+    R.wizQual    = { S(252), S(66),  S(380), S(86) };
+    R.wizCancel  = { S(388), S(66),  S(458), S(86) };
+    R.wizProg    = { S(12),  S(96),  S(458), S(108) };
+    R.wizNote    = { S(12),  S(112), S(458), S(128) };
     for (int i = 0; i < 6; i++) {
         int y = S(288) + i * S(20);
         R.row[i]     = { S(8),   y, S(396), y + S(18) };
@@ -3785,6 +3979,28 @@ static void aceGenerate() {
         if (swscanf(ACE_DURS[g_aceDurIdx], L"%lf", &d) == 1 && d > 0)
             job->set("duration", mj::number(d));
     }
+    if (g_aceEngine == 1) {
+        if (!acecpp::available()) {
+            aceNote("internal C++ engine: kernel not in this build yet "
+                    "(switch to PY, or wait for the ONNX backend)");
+            return;
+        }
+        SYSTEMTIME st;
+        GetLocalTime(&st);
+        wchar_t idb[64];
+        swprintf(idb, 64, L"cpp%02d%02d%02d-%lu", st.wHour, st.wMinute, st.wSecond,
+                 (unsigned long)GetTickCount());
+        std::wstring outPath = ace::dirOut() + L"\\" + idb + L".wav";
+        std::string cerr;
+        if (!acecpp::queueGenerate(job, outPath, &cerr)) { aceNote("internal: " + cerr); return; }
+        aceNote(wtou8((std::wstring(L"internal engine: queued ") + idb).c_str()));
+        InvalidateRect(g.hAce, nullptr, FALSE);
+        return;
+    }
+    if (g_aceTier == 1 && aceQualitySetMissing()) {
+        aceNote("quality models missing — press SETUP to download them");
+        return;
+    }
     std::string err;
     if (!ace::startWorker(&err)) { aceNote("worker: " + err); return; }
     std::string id = ace::queueJob(job);
@@ -3839,7 +4055,28 @@ static void acePickModelsDir() {
     InvalidateRect(g.hAce, nullptr, FALSE);
 }
 
+static void aceWizFast() {
+    std::vector<dl::Component> set(dl::fastSet());
+    if (aceStartDownload(set, L"fast set")) aceNote("downloading fast set (~27 GB)...");
+    else aceNote("download already running");
+}
+static void aceWizQuality() {
+    std::vector<dl::Component> set(dl::fastSet());
+    set.insert(set.end(), dl::qualityExtra().begin(), dl::qualityExtra().end());
+    if (aceStartDownload(set, L"quality set")) aceNote("downloading quality set (~46 GB)...");
+    else aceNote("download already running");
+}
+
 static int aceHitAt(const POINT& pt, const AceRects& R) {
+    // the setup overlay swallows everything while it is up
+    DlSnap ds = dlSnapshot();
+    if (ds.active || g_aceMissing || g_aceWizForced) {
+        if (PtInRect(&R.wizFolder, pt)) return AH_WFOLDER;
+        if (PtInRect(&R.wizFast, pt)) return AH_WFAST;
+        if (PtInRect(&R.wizQual, pt)) return AH_WQUAL;
+        if (PtInRect(&R.wizCancel, pt)) return AH_WCANCEL;
+        return AH_NONE;
+    }
     if (PtInRect(&R.tierFast, pt)) return AH_TF;
     if (PtInRect(&R.tierQual, pt)) return AH_TQ;
     if (PtInRect(&R.think, pt)) return AH_THINK;
@@ -3848,6 +4085,9 @@ static int aceHitAt(const POINT& pt, const AceRects& R) {
     if (PtInRect(&R.offBtn, pt)) return AH_OFF;
     if (PtInRect(&R.gen, pt)) return AH_GEN;
     if (PtInRect(&R.folder, pt)) return AH_FOLDER;
+    if (PtInRect(&R.engPy, pt)) return AH_ENGPY;
+    if (PtInRect(&R.engCpp, pt)) return AH_ENGCPP;
+    if (PtInRect(&R.setupBtn, pt)) return AH_SETUP;
     for (int i = 0; i < 6; i++) {
         if (PtInRect(&R.rowAdd[i], pt)) return AH_ADD0 + i;
         if (PtInRect(&R.rowPlay[i], pt)) return AH_PLAY0 + i;
@@ -3866,7 +4106,23 @@ static void aceClick(int h) {
     case AH_DUR:   g_aceDurIdx = (g_aceDurIdx + 1) % 6; saveSettings(); break;
     case AH_OFF:   g_aceOffIdx = (g_aceOffIdx + 1) % 3; saveSettings(); break;
     case AH_GEN:   aceGenerate(); break;
-    case AH_FOLDER: acePickModelsDir(); break;
+    case AH_FOLDER: acePickModelsDir(); g_aceMissing = aceFastSetMissing(); break;
+    case AH_ENGPY:
+        g_aceEngine = 0; saveSettings();
+        aceNote("engine: python worker");
+        break;
+    case AH_ENGCPP:
+        g_aceEngine = 1; saveSettings();
+        aceNote("engine: internal C++ (" + acecpp::backend() + ")");
+        break;
+    case AH_SETUP: g_aceWizForced = true; break;
+    case AH_WFOLDER: acePickModelsDir(); g_aceMissing = aceFastSetMissing(); break;
+    case AH_WFAST: aceWizFast(); break;
+    case AH_WQUAL: aceWizQuality(); break;
+    case AH_WCANCEL:
+        if (dlSnapshot().active) aceWizCancelClick();
+        else g_aceWizForced = false;
+        break;
     default:
         if (h >= AH_ROW0 && h < AH_ADD0) { g_aceSel = h - AH_ROW0; break; }
         if (h >= AH_ADD0 && h < AH_PLAY0) { aceTakeAdd(h - AH_ADD0, false); break; }
@@ -3897,6 +4153,7 @@ static LRESULT CALLBACK AceProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         g_aceSt = ace::readStatus();
         g_aceAlive = ace::workerAlive();
         g_aceTakes = ace::scanTakes(6);
+        g_aceMissing = aceFastSetMissing();
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     case WM_SIZE:
@@ -4074,8 +4331,13 @@ static LRESULT CALLBACK AceProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             aceBtn(dc, R.rowPlay[i], L"PLAY", g_aceHov == AH_PLAY0 + i, false, false, g.fTiny, theme::TEXT_DIM);
         }
         SelectObject(dc, fo);
-        // folder row
+        // folder + engine + setup row
         aceBtn(dc, R.folder, L"FOLDER", g_aceHov == AH_FOLDER, false, false, g.fTiny, theme::TEXT);
+        aceBtn(dc, R.engPy, L"PY", g_aceHov == AH_ENGPY, false, g_aceEngine == 0, g.fTiny,
+               g_aceEngine == 0 ? theme::TEXT : theme::TEXT_DIM);
+        aceBtn(dc, R.engCpp, L"C++", g_aceHov == AH_ENGCPP, false, g_aceEngine == 1, g.fTiny,
+               g_aceEngine == 1 ? theme::TEXT : theme::TEXT_DIM);
+        aceBtn(dc, R.setupBtn, L"SETUP", g_aceHov == AH_SETUP, false, false, g.fTiny, theme::TEXT);
         {
             std::wstring mdl = ace::dirModels();
             SetBkMode(dc, TRANSPARENT);
@@ -4084,6 +4346,77 @@ static LRESULT CALLBACK AceProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             DrawTextW(dc, mdl.c_str(), -1, &R.modelsTxt,
                       DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
             SelectObject(dc, fo);
+        }
+        // ---- model setup overlay (first run / manual / download active) ----
+        {
+            DlSnap ds = dlSnapshot();
+            if (ds.active || g_aceMissing || g_aceWizForced) {
+                RECT panel = { S(4), S(20), cw - S(4), cr.bottom - S(8) };
+                fillR(dc, panel, theme::PANEL2);
+                FrameRect(dc, &panel, brushFor(theme::RED_DIM));
+                SetBkMode(dc, TRANSPARENT);
+                HFONT fo2 = (HFONT)SelectObject(dc, g.fSmall);
+                SetTextColor(dc, theme::RED_HI);
+                RECT wt = { panel.left + S(8), panel.top + S(4), panel.right - S(8), panel.top + S(20) };
+                DrawTextW(dc, L"MODEL SETUP", -1, &wt,
+                          DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+                fo2 = (HFONT)SelectObject(dc, g.fTiny);
+                std::wstring stat;
+                if (ds.active) {
+                    wchar_t b[192];
+                    swprintf(b, 192, L"downloading %s  %d%%", wtou8(ds.target).c_str(), ds.pct);
+                    stat = b;
+                } else if (!ds.err.empty()) {
+                    stat = L"error: " + ds.err;
+                } else if (ds.ok && !g_aceMissing) {
+                    stat = L"all models present — ready to generate";
+                } else {
+                    stat = L"missing:";
+                    for (auto& c : dl::fastSet())
+                        if (!dl::componentPresent(ace::dirModels(), c.name))
+                            stat += L" " + c.name;
+                }
+                SetTextColor(dc, (ds.active || ds.err.empty()) ? theme::TEXT : theme::RED_HI);
+                DrawTextW(dc, stat.c_str(), -1, &R.wizStatus,
+                          DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
+                if (ds.active) {
+                    std::wstring note = ds.currentFile;
+                    if (ds.bytesTotal > 0) {
+                        wchar_t b[96];
+                        swprintf(b, 96, L"   %lld / %lld MB",
+                                 ds.bytesDone / 1048576, ds.bytesTotal / 1048576);
+                        note += b;
+                    }
+                    SetTextColor(dc, theme::TEXT_DIM);
+                    DrawTextW(dc, note.c_str(), -1, &R.wizNote,
+                              DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
+                }
+                RECT tr2 = R.wizProg;
+                fillR(dc, tr2, theme::LED_BG);
+                FrameRect(dc, &tr2, brushFor(theme::RED_DIM));
+                if (ds.active && ds.bytesTotal > 0) {
+                    int pw3 = R.wizProg.right - R.wizProg.left - 4;
+                    int fw3 = (int)((long long)pw3 * ds.bytesDone / ds.bytesTotal);
+                    if (fw3 > 0) {
+                        RECT fr3 = { R.wizProg.left + 2, R.wizProg.top + 2,
+                                     R.wizProg.left + 2 + fw3, R.wizProg.bottom - 2 };
+                        fillR(dc, fr3, theme::RED);
+                    }
+                }
+                SelectObject(dc, fo2);
+                aceBtn(dc, R.wizFolder, L"CHOOSE FOLDER", g_aceHov == AH_WFOLDER, false, false,
+                       g.fTiny, theme::TEXT);
+                aceBtn(dc, R.wizFast, L"DOWNLOAD FAST", g_aceHov == AH_WFAST, false, ds.active,
+                       g.fTiny, theme::TEXT);
+                aceBtn(dc, R.wizQual, L"DOWNLOAD QUALITY", g_aceHov == AH_WQUAL, false, false,
+                       g.fTiny, theme::TEXT);
+                if (ds.active)
+                    aceBtn(dc, R.wizCancel, L"CANCEL", g_aceHov == AH_WCANCEL, false, false,
+                           g.fTiny, theme::TEXT);
+                else
+                    aceBtn(dc, R.wizCancel, L"CLOSE", g_aceHov == AH_WCANCEL, false, false,
+                           g.fTiny, theme::TEXT);
+            }
         }
         EndPaint(hwnd, &ps);
         return 0;
@@ -4097,11 +4430,12 @@ static void toggleStudio() {
     if (g.hAce) {
         if (g.aceVisible) {
             ace::ensureDirs();
+            g_aceMissing = aceFastSetMissing();
             acePlaceEdits();
             SetWindowPos(g.hAce, nullptr, g.aceX, g.aceY, S(ACEW), S(ACEH), SWP_NOZORDER | SWP_NOACTIVATE);
             ShowWindow(g.hAce, SW_SHOW);
             SetTimer(g.hAce, 1, 500, nullptr);
-            ace::startWorker(nullptr);  // warm the worker while the user types
+            if (g_aceEngine == 0) ace::startWorker(nullptr);  // warm the worker (python mode)
         } else {
             KillTimer(g.hAce, 1);
             ShowWindow(g.hAce, SW_HIDE);
@@ -4362,6 +4696,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
 
     saveSettings();
     web::stop();
+    if (g_dl.cancel) SetEvent(g_dl.cancel);
+    if (g_dlThread) { WaitForSingleObject(g_dlThread, 2000); CloseHandle(g_dlThread); g_dlThread = nullptr; }
     ace::stopWorker();
     trayRemove();
     g.engine.shutdown();
