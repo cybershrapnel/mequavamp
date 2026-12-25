@@ -140,6 +140,28 @@ land in the outputs dir (ini `AceOut`, default `J:\AceStep\outputs`) as
 | `state` | — | `status{...}` + `list{tracks[]...}` combined (what the web deck polls) |
 | `web` | `on` (bool), `lib` (bool), `gen` (bool), `port` (int), `host` (str) | `running`, `port`, `lib`, `gen` |
 
+### AceStep engine & first-run setup
+
+| Command | Params | Result fields |
+|---|---|---|
+| `aimode` | `engine`: "python" \| "internal" | `engine`, `available`, `backend` |
+| `acesetup` | `folder` (str), `component` (str), `set`: "fast"/"quality"/"all" | `models`, `started`, `active`, `done`, `pct`, `bytesDone`, `bytesTotal`, `current`, `error`, `modelsMissing`, `engine` |
+
+- The Studio carries an engine toggle (**PY** = Python worker, **C++** = the
+  internal native engine) and a **SETUP** button. On first run (empty model
+  folder) the MODEL SETUP overlay appears automatically: choose the folder,
+  then download the fast set (~27 GB: turbo 2B DiT + LM 1.7B + VAE + text
+  encoder) or the quality set (~46 GB: adds the XL 4B DiT). Downloads resume
+  across runs and skip files that are already complete.
+- `acesetup` with no action params is a pure status query. `component`
+  downloads exactly one component (fast-set names, `acestep-v15-xl-turbo`,
+  or the optional LMs `acestep-5Hz-lm-0.6B` / `acestep-5Hz-lm-4B`).
+- The internal C++ engine runs generation in-process (no Python at runtime)
+  once its ONNX Runtime kernel is present; until then `available` is false
+  and generation uses the Python worker.
+- Sources: ModelScope first (no auth), HuggingFace fallback, with a
+  built-in file manifest as last resort.
+
 ## Examples
 
 **Sort by artist, then list everything with tags** (one batched file):
