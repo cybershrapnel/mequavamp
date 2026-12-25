@@ -2,13 +2,13 @@
 CXX ?= g++
 WINDRES ?= windres
 CXXFLAGS = -std=gnu++17 -O2 -Wall -DUNICODE -D_UNICODE -municode -Iminimp3
-SRC = src/main.cpp src/decoders.cpp src/engine.cpp src/tags.cpp src/eq.cpp src/art.cpp
-LIBS = -lgdi32 -luser32 -lcomdlg32 -lshell32 -lole32 -lxaudio2_9 -lgdiplus
+SRC = src/main.cpp src/ace.cpp src/decoders.cpp src/engine.cpp src/tags.cpp src/eq.cpp src/art.cpp
+LIBS = -lgdi32 -luser32 -lcomdlg32 -lshell32 -lole32 -lxaudio2_9 -lgdiplus -luuid
 
 res/app_res.o: res/app.rc res/app.ico
 	$(WINDRES) res/app.rc -O coff -o res/app_res.o
 
-mequavamp.exe: $(SRC) res/app_res.o src/common.h src/engine.h src/decoders.h src/tags.h src/fft.h src/eq.h src/art.h minimp3/minimp3.h
+mequavamp.exe: $(SRC) res/app_res.o src/common.h src/engine.h src/decoders.h src/tags.h src/fft.h src/eq.h src/art.h src/ace.h minimp3/minimp3.h
 	$(CXX) $(CXXFLAGS) $(SRC) res/app_res.o -o $@ $(LIBS) -mwindows
 
 clean:

@@ -7,9 +7,11 @@
 #include "fft.h"
 #include "art.h"
 #include "json.h"
+#include "ace.h"
 #include <windowsx.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <shobjidl.h>
 #include <commdlg.h>
 #include <random>
 #include <map>
@@ -35,13 +37,15 @@ constexpr int ARTW = 170, ATH = 188;
 constexpr int EQ_SLIDERS = 10;
 constexpr int EQ_X0 = 8, EQ_PITCH = 20, EQ_SW = 14;
 constexpr int EQ_SY0 = 40, EQ_SH = 120;
+constexpr int ACEW = 470, ACEH = 432;           // AceStep studio window
+enum { IDC_ACE_CAP = 301, IDC_ACE_LRC = 302 };  // studio EDIT controls
 
-enum Widget { W_NONE = 0, W_PREV, W_PLAY, W_PAUSE, W_STOP, W_NEXT, W_SHUF, W_REP, W_EQ, W_PL, W_VZ, W_AA, W_SKIN, W_MAG };
+enum Widget { W_NONE = 0, W_PREV, W_PLAY, W_PAUSE, W_STOP, W_NEXT, W_SHUF, W_REP, W_EQ, W_PL, W_VZ, W_AA, W_SKIN, W_MAG, W_GEN };
 
 enum {
     ID_PLAYPAUSE = 1001, ID_STOP, ID_PREV, ID_NEXT, ID_ADDF, ID_ADDD,
     ID_SHUFC, ID_REPC, ID_VIZM, ID_LSTM, ID_EQM, ID_ARTM, ID_GHK, ID_EXIT,
-    ID_LADD, ID_LDIR, ID_LDEL, ID_LCLR, ID_LSAVE, ID_LLOAD, ID_SKNM, ID_MAGM
+    ID_LADD, ID_LDIR, ID_LDEL, ID_LCLR, ID_LSAVE, ID_LLOAD, ID_SKNM, ID_MAGM, ID_ACEM
 };
 
 enum { HK_NEXT = 2001, HK_PREV, HK_PLAY, HK_STOP };
@@ -58,19 +62,19 @@ struct AppState {
     std::vector<int> order;
     int orderPos = -1;
     int volume = 70;
-    bool vizVisible = false, listVisible = false, eqVisible = false, artVisible = false, skinsVisible = false;
+    bool vizVisible = false, listVisible = false, eqVisible = false, artVisible = false, skinsVisible = false, aceVisible = false;
     bool globalKeys = true;
     bool noAudio = false;
     std::wstring errMsg;
     DWORD errUntil = 0;
-    HWND hPlayer = nullptr, hList = nullptr, hViz = nullptr, hEq = nullptr, hArt = nullptr, hSkins = nullptr;
+    HWND hPlayer = nullptr, hList = nullptr, hViz = nullptr, hEq = nullptr, hArt = nullptr, hSkins = nullptr, hAce = nullptr;
     HFONT fLed = nullptr, fUi = nullptr, fSmall = nullptr, fWord = nullptr, fTiny = nullptr;
     HFONT pfUi = nullptr, pfSmall = nullptr, pfTiny = nullptr;  // player-only 1x set
     std::wstring iniPath, plPath;
     bool exiting = false;
     // startup geometry
     int startX = 0, startY = 0, listX = 0, listY = 0, listW = 300, listH = 300;
-    int vizX = 0, vizY = 0, eqX = 0, eqY = 0, artX = 0, artY = 0, skinX = 0, skinY = 0;
+    int vizX = 0, vizY = 0, eqX = 0, eqY = 0, artX = 0, artY = 0, skinX = 0, skinY = 0, aceX = 0, aceY = 0;
 };
 static AppState g;
 
@@ -116,6 +120,7 @@ static void toggleEq();
 static void toggleArt();
 static void toggleSkins();
 static void toggleMagnets();
+static void toggleStudio();
 static void loadArtForCurrent();
 static void saveSettings();
 static void setErrMsg(const std::wstring& m);
@@ -130,10 +135,30 @@ static void agentPoll();
 // docking: satellite windows snap to the player's edges and follow it
 // ---------------------------------------------------------------------
 // dock side: 0 = free, 1 = left, 2 = right, 3 = top, 4 = bottom (vs player)
-static int g_dockList = 0, g_dockViz = 0, g_dockEq = 0, g_dockArt = 0, g_dockSkins = 0;
+static int g_dockList = 0, g_dockViz = 0, g_dockEq = 0, g_dockArt = 0, g_dockSkins = 0, g_dockAce = 0;
 static bool g_magnets = true;  // magnetic sticky docking on/off
 static int g_uiScale = 1;      // satellite UI scale: 1 / 2 / 3
 static inline int S(int v) { return v * g_uiScale; }
+
+// ---------------------------------------------------------------------
+// ACE studio state (the worker bridge itself lives in ace.h / ace.cpp)
+// ---------------------------------------------------------------------
+enum { AH_NONE = 0, AH_TF, AH_TQ, AH_THINK, AH_INSTR, AH_DUR, AH_OFF, AH_GEN,
+       AH_FOLDER, AH_ROW0, AH_ADD0 = AH_ROW0 + 6, AH_PLAY0 = AH_ROW0 + 12 };
+static int g_aceTier = 0;          // 0 = fast (2B turbo), 1 = quality (4B XL turbo)
+static bool g_aceThink = true;     // use the 5Hz LM (richer results, slower)
+static bool g_aceInstr = false;    // instrumental (no vocals)
+static int g_aceDurIdx = 0;        // index into ACE_DURS (0 = auto)
+static int g_aceOffIdx = 0;        // 0 auto / 1 on / 2 off
+static int g_aceSel = -1;          // selected take row
+static int g_aceHov = AH_NONE;     // hovered studio widget
+static ace::Status g_aceSt;        // cached worker status (500ms timer)
+static bool g_aceAlive = false;
+static std::vector<ace::Take> g_aceTakes;
+static std::wstring g_aceNote;     // transient one-line note (errors, queued id)
+static DWORD g_aceNoteUntil = 0;
+static const wchar_t* ACE_DURS[] = { L"AUTO", L"15", L"30", L"60", L"120", L"300" };
+static const wchar_t* ACE_OFFS[] = { L"AUTO", L"ON", L"OFF" };
 
 static int* dockSlotFor(HWND hwnd) {
     if (hwnd == g.hList) return &g_dockList;
@@ -141,6 +166,7 @@ static int* dockSlotFor(HWND hwnd) {
     if (hwnd == g.hEq)   return &g_dockEq;
     if (hwnd == g.hArt)  return &g_dockArt;
     if (hwnd == g.hSkins) return &g_dockSkins;
+    if (hwnd == g.hAce)  return &g_dockAce;
     return nullptr;
 }
 
@@ -185,6 +211,7 @@ static void dockFollowRect(const RECT& m) {
     if (g.hEq   && g_dockEq   && g.eqVisible)   dockReposition(g.hEq,   g_dockEq,   m);
     if (g.hArt  && g_dockArt  && g.artVisible)  dockReposition(g.hArt,  g_dockArt,  m);
     if (g.hSkins && g_dockSkins && g.skinsVisible) dockReposition(g.hSkins, g_dockSkins, m);
+    if (g.hAce && g_dockAce && g.aceVisible) dockReposition(g.hAce, g_dockAce, m);
 }
 
 static void dockFollowAll() {
@@ -810,6 +837,22 @@ static void saveSettings() {
     iniSetStr(L"Skin", g_skin.name);
     iniSet(L"Magnets", g_magnets ? 1 : 0);
     iniSet(L"UiScale", g_uiScale);
+    iniSet(L"AceVisible", g.aceVisible ? 1 : 0);
+    iniSet(L"AceTier", g_aceTier);
+    iniSet(L"AceThink", g_aceThink ? 1 : 0);
+    iniSet(L"AceInstr", g_aceInstr ? 1 : 0);
+    iniSet(L"AceOffload", g_aceOffIdx);
+    iniSet(L"AceDur", g_aceDurIdx);
+    if (g.hAce && IsWindow(g.hAce)) {
+        RECT r; GetWindowRect(g.hAce, &r);
+        g.aceX = r.left; g.aceY = r.top;
+        iniSet(L"AceX", r.left);
+        iniSet(L"AceY", r.top);
+        iniSet(L"AceDock", g_dockAce);
+    }
+    iniSetStr(L"AceRepo", ace::dirRepo());
+    iniSetStr(L"AceModels", ace::dirModels());
+    iniSetStr(L"AceOut", ace::dirOut());
 }
 
 static void loadSettings() {
@@ -828,6 +871,8 @@ static void loadSettings() {
     g.artY = g.startY;
     g.skinX = g.startX - 320;
     g.skinY = 160;
+    g.aceX = g.startX - ACEW - 12;
+    g.aceY = g.startY;
 
     g.volume = iniGet(L"Volume", 70);
     if (g.volume < 0) g.volume = 0;
@@ -874,6 +919,21 @@ static void loadSettings() {
     g_uiScale = iniGet(L"UiScale", 1);
     if (g_uiScale < 1) g_uiScale = 1;
     if (g_uiScale > 3) g_uiScale = 3;
+    g.aceVisible = iniGet(L"AceVisible", 0) != 0;
+    g_aceTier = iniGet(L"AceTier", 0);
+    g_aceThink = iniGet(L"AceThink", 1) != 0;
+    g_aceInstr = iniGet(L"AceInstr", 0) != 0;
+    g_aceOffIdx = iniGet(L"AceOffload", 0);
+    g_aceDurIdx = iniGet(L"AceDur", 0);
+    if (g_aceTier < 0) g_aceTier = 0;
+    if (g_aceTier > 1) g_aceTier = 1;
+    if (g_aceOffIdx < 0 || g_aceOffIdx > 2) g_aceOffIdx = 0;
+    if (g_aceDurIdx < 0 || g_aceDurIdx > 5) g_aceDurIdx = 0;
+    g.aceX = iniGet(L"AceX", g.aceX);
+    g.aceY = iniGet(L"AceY", g.aceY);
+    g_dockAce = iniGet(L"AceDock", 0);
+    ace::setDirs(iniGetStr(L"AceRepo", L""), iniGetStr(L"AceModels", L""), iniGetStr(L"AceOut", L""));
+    ace::ensureDirs();
 }
 
 static void loadEqSettings() {
@@ -904,7 +964,7 @@ static void applyGlobalKeys() {
 // ---------------------------------------------------------------------
 struct Layout {
     RECT title;
-    RECT bAa, bEq, bPl, bVz, bSkn, bMag;
+    RECT bAa, bEq, bPl, bVz, bSkn, bMag, bGen;
     RECT track;
     RECT bPrev, bPlay, bPause, bStop, bNext;
     RECT bShuf, bRep;
@@ -925,6 +985,7 @@ static Layout computeLayout() {
     L.bAa = { L.bEq.left - gap - bw, by, L.bEq.left - gap, by + bh };
     L.bSkn = { L.bAa.left - gap - bw, by, L.bAa.left - gap, by + bh };
     L.bMag = { L.bSkn.left - gap - bw, by, L.bSkn.left - gap, by + bh };
+    L.bGen = { L.bMag.left - gap - bw, by, L.bMag.left - gap, by + bh };
     L.track = { 4, 17, PW - 4, 31 };
     L.bPrev = { 4, 33, 22, 49 };
     L.bPlay = { 24, 33, 42, 49 };
@@ -956,6 +1017,7 @@ static Widget hitWidget(POINT pt) {
     if (PtInRect(&L.bVz, pt)) return W_VZ;
     if (PtInRect(&L.bSkn, pt)) return W_SKIN;
     if (PtInRect(&L.bMag, pt)) return W_MAG;
+    if (PtInRect(&L.bGen, pt)) return W_GEN;
     return W_NONE;
 }
 
@@ -977,6 +1039,7 @@ static void doWidget(int w) {
     case W_AA: toggleArt(); break;
     case W_SKIN: toggleSkins(); break;
     case W_MAG: toggleMagnets(); break;
+    case W_GEN: toggleStudio(); break;
     default: break;
     }
 }
@@ -1220,6 +1283,7 @@ static void drawPlayer(HDC target) {
     drawTitleBtn(dc, L.bVz, L"VZ", g_hover == W_VZ, g_press == W_VZ, g.vizVisible);
     drawTitleBtn(dc, L.bSkn, L"SKN", g_hover == W_SKIN, g_press == W_SKIN, g.skinsVisible);
     drawTitleBtn(dc, L.bMag, L"MAG", g_hover == W_MAG, g_press == W_MAG, g_magnets);
+    drawTitleBtn(dc, L.bGen, L"GEN", g_hover == W_GEN, g_press == W_GEN, g.aceVisible);
 
     // ---- track row (marquee) with top inner shadow ----
     RECT shadow = { 0, 16, cw, 17 };
@@ -1410,6 +1474,7 @@ static void playerMenuCmd(int cmd) {
     case ID_LSTM: toggleList(); break;
     case ID_EQM: toggleEq(); break;
     case ID_MAGM: toggleMagnets(); break;
+    case ID_ACEM: toggleStudio(); break;
     case ID_ARTM: toggleArt(); break;
     case ID_SKNM: toggleSkins(); break;
     case ID_GHK:
@@ -1498,7 +1563,7 @@ static LRESULT CALLBACK PlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         Layout L = computeLayout();
         if (PtInRect(&L.bAa, pt) || PtInRect(&L.bEq, pt) ||
             PtInRect(&L.bPl, pt) || PtInRect(&L.bVz, pt) || PtInRect(&L.bSkn, pt) ||
-            PtInRect(&L.bMag, pt))
+            PtInRect(&L.bMag, pt) || PtInRect(&L.bGen, pt))
             return HTCLIENT;
         if (pt.y < 15) return HTCAPTION; // system-drag the skinned title bar
         return DefWindowProcW(hwnd, msg, wp, lp);
@@ -1643,6 +1708,7 @@ static LRESULT CALLBACK PlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         AppendMenuW(m, MF_STRING, ID_LSTM, L"Playlist");
         AppendMenuW(m, MF_STRING, ID_SKNM, L"&Skins...");
         AppendMenuW(m, MF_STRING, ID_MAGM, L"Magnetic &docking");
+        AppendMenuW(m, MF_STRING, ID_ACEM, L"AceStep &Studio...");
         AppendMenuW(m, MF_STRING, ID_GHK, L"Global hotkeys");
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(m, MF_STRING, ID_EXIT, L"E&xit");
@@ -1653,6 +1719,7 @@ static LRESULT CALLBACK PlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         CheckMenuItem(m, ID_EQM, MF_BYCOMMAND | (g.eqVisible ? MF_CHECKED : MF_UNCHECKED));
         CheckMenuItem(m, ID_SKNM, MF_BYCOMMAND | (g.skinsVisible ? MF_CHECKED : MF_UNCHECKED));
         CheckMenuItem(m, ID_MAGM, MF_BYCOMMAND | (g_magnets ? MF_CHECKED : MF_UNCHECKED));
+        CheckMenuItem(m, ID_ACEM, MF_BYCOMMAND | (g.aceVisible ? MF_CHECKED : MF_UNCHECKED));
         CheckMenuItem(m, ID_GHK, MF_BYCOMMAND | (g.globalKeys ? MF_CHECKED : MF_UNCHECKED));
         int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, nullptr);
         DestroyMenu(m);
@@ -3322,6 +3389,95 @@ static mj::Ptr cmdFixtag(const mj::Ptr& cmd) {
     return r;
 }
 
+// ---- ACE-Step generation commands (worker bridge in ace.cpp) ----
+static mj::Ptr cmdGen(const mj::Ptr& cmd) {
+    auto job = mj::obj();
+    static const char* passthru[] = { "caption", "lyrics", "tier", "dit", "lm",
+                                      "keyscale", "vocal_language", "format", "offload", "quant" };
+    for (const char* k : passthru) {
+        const mj::Ptr* v = cmd->find(k);
+        if (v && (*v)->isStr()) job->set(k, mj::string((*v)->str));
+    }
+    if (cmd->find("instrumental")) job->set("instrumental", mj::boolean(cmd->getB("instrumental")));
+    if (cmd->find("thinking"))     job->set("thinking", mj::boolean(cmd->getB("thinking")));
+    if (cmd->find("batch"))        job->set("batch", mj::number(cmd->getN("batch", 1)));
+    if (cmd->find("steps"))        job->set("steps", mj::number(cmd->getN("steps", 8)));
+    if (cmd->find("bpm"))          job->set("bpm", mj::number(cmd->getN("bpm")));
+    if (cmd->find("duration"))     job->set("duration", mj::number(cmd->getN("duration", -1)));
+    if (cmd->find("seed"))         job->set("seed", mj::number(cmd->getN("seed", -1)));
+    if (cmd->find("guidance"))     job->set("guidance_scale", mj::number(cmd->getN("guidance")));
+    if (cmd->find("shift"))        job->set("shift", mj::number(cmd->getN("shift")));
+    std::string err;
+    if (!ace::startWorker(&err)) return errR("ace worker: " + err);
+    std::string id = ace::queueJob(job);
+    if (id.empty()) return errR("ace: failed to queue job");
+    auto r = okR();
+    r->set("id", mj::string(id));
+    r->set("state", mj::string("queued"));
+    return r;
+}
+
+static mj::Ptr cmdGenStatus(const mj::Ptr&) {
+    ace::Status st = ace::readStatus();
+    auto w = mj::obj();
+    w->set("alive", mj::boolean(ace::workerAlive()));
+    w->set("state", mj::string(st.fileOk ? st.state : "offline"));
+    w->set("pct", mj::number(st.pct));
+    w->set("desc", mj::string(st.desc));
+    w->set("msg", mj::string(st.msg));
+    w->set("vram_mb", mj::number(st.vramMb));
+    w->set("dit", mj::string(st.dit));
+    w->set("lm", mj::string(st.lm));
+    int pending = 0;
+    {
+        WIN32_FIND_DATAW fd;
+        HANDLE h = FindFirstFileW((ace::jobsDir() + L"\\incoming\\*.json").c_str(), &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            do { if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) pending++; }
+            while (FindNextFileW(h, &fd));
+            FindClose(h);
+        }
+    }
+    auto takes = ace::scanTakes(10);
+    auto ta = mj::arr();
+    for (auto& t : takes) {
+        auto o = mj::obj();
+        o->set("id", mj::string(t.id));
+        o->set("file", mj::string(t.file));
+        o->set("seed", mj::number(t.seed));
+        o->set("bpm", mj::number(t.bpm));
+        o->set("duration", mj::number(t.duration));
+        o->set("keyscale", mj::string(t.keyscale));
+        o->set("tier", mj::string(t.tier));
+        o->set("secs", mj::number(t.secs));
+        ta->push(o);
+    }
+    auto r = okR();
+    r->set("worker", w);
+    r->set("pending", mj::number(pending));
+    r->set("takes", ta);
+    return r;
+}
+
+static mj::Ptr cmdGenAdd(const mj::Ptr& cmd) {
+    std::string id = cmd->getS("id");
+    if (id.empty()) return errR("genadd requires 'id'");
+    std::vector<std::string> files;
+    ace::Take meta;
+    if (!ace::takeById(id, &files, &meta) || files.empty())
+        return errR("no such take: " + id);
+    std::vector<std::wstring> paths;
+    for (auto& f : files) paths.push_back(u8tow(f.c_str()));
+    int first = plAddFiles(paths);
+    updateListCaption();
+    auto r = okR();
+    r->set("added", mj::number((int)files.size()));
+    r->set("first", mj::number(first));
+    r->set("count", mj::number((int)g.pl.size()));
+    r->set("file", mj::string(files[0]));
+    return r;
+}
+
 static mj::Ptr agentExec(const mj::Ptr& cmd) {
     if (!cmd || !cmd->isObj()) return errR("command must be a JSON object");
     std::string c = cmd->getS("cmd");
@@ -3371,6 +3527,9 @@ static mj::Ptr agentExec(const mj::Ptr& cmd) {
     }
     if (c == "clear") { int n = (int)g.pl.size(); clearPlaylistForce(); auto r = okR(); r->set("cleared", mj::number(n)); return r; }
     if (c == "add")    return cmdAdd(cmd);
+    if (c == "gen")       return cmdGen(cmd);
+    if (c == "genstatus") return cmdGenStatus(cmd);
+    if (c == "genadd")    return cmdGenAdd(cmd);
     if (c == "remove" || c == "rm" || c == "del" || c == "delete") return cmdRemove(cmd);
     if (c == "sort")   return cmdSort(cmd);
     if (c == "build")  return cmdBuild(cmd);
@@ -3422,6 +3581,432 @@ static void agentPoll() {
         MoveFileExW(src.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING);
         logLine(L"agent: ran " + fname);
     }
+}
+
+// ---------------------------------------------------------------------
+// ACE studio: generate music with ACE-Step (worker bridge in ace.cpp)
+// ---------------------------------------------------------------------
+struct AceRects {
+    RECT tierFast, tierQual, think, instr, durBtn, offBtn, gen, folder;
+    RECT prog, statusLine, takesLbl, modelsTxt, ledTxt;
+    RECT row[6], rowAdd[6], rowPlay[6];
+};
+
+static void aceRects(AceRects& R) {
+    R.tierFast   = { S(8),   S(20),  S(112), S(40) };
+    R.tierQual   = { S(118), S(20),  S(238), S(40) };
+    R.ledTxt     = { S(258), S(20),  S(462), S(40) };
+    R.think      = { S(8),   S(184), S(100), S(204) };
+    R.instr      = { S(352), S(106), S(462), S(120) };
+    R.durBtn     = { S(106), S(184), S(206), S(204) };
+    R.offBtn     = { S(212), S(184), S(330), S(204) };
+    R.gen        = { S(8),   S(208), S(462), S(236) };
+    R.prog       = { S(8),   S(240), S(462), S(252) };
+    R.statusLine = { S(8),   S(254), S(462), S(268) };
+    R.takesLbl   = { S(8),   S(272), S(462), S(284) };
+    R.folder     = { S(8),   S(410), S(76),  S(428) };
+    R.modelsTxt  = { S(82),  S(410), S(462), S(428) };
+    for (int i = 0; i < 6; i++) {
+        int y = S(288) + i * S(20);
+        R.row[i]     = { S(8),   y, S(396), y + S(18) };
+        R.rowAdd[i]  = { S(400), y, S(430), y + S(18) };
+        R.rowPlay[i] = { S(434), y, S(461), y + S(18) };
+    }
+}
+
+static HWND g_hAceCap = nullptr, g_hAceLrc = nullptr;
+
+static void acePlaceEdits() {
+    if (g_hAceCap) MoveWindow(g_hAceCap, S(8), S(56), S(454), S(46), TRUE);
+    if (g_hAceLrc) MoveWindow(g_hAceLrc, S(8), S(120), S(454), S(60), TRUE);
+}
+
+static void aceBtn(HDC dc, const RECT& rrIn, const wchar_t* label, bool hov, bool prs,
+                   bool active, HFONT f, COLORREF txt) {
+    RECT rr = rrIn;
+    COLORREF bg = prs ? theme::RED_DIM : (active ? theme::RED : (hov ? theme::PANEL2 : theme::PANEL));
+    fillR(dc, rr, bg);
+    FrameRect(dc, &rr, brushFor((active || hov || prs) ? theme::RED_HI : theme::RED_DIM));
+    SetBkMode(dc, TRANSPARENT);
+    HFONT fo = (HFONT)SelectObject(dc, f);
+    SetTextColor(dc, txt);
+    DrawTextW(dc, label, -1, &rr, DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+    SelectObject(dc, fo);
+}
+
+static void aceCheck(HDC dc, const RECT& r, const wchar_t* label, bool on) {
+    RECT box = { r.left, r.top + (S(14) - S(10)) / 2, r.left + S(10), r.top + (S(14) + S(10)) / 2 };
+    fillR(dc, box, on ? theme::RED : theme::LED_BG);
+    FrameRect(dc, &box, brushFor(theme::RED_DIM));
+    if (on) {
+        HPEN pen = CreatePen(PS_SOLID, 2, theme::WHITE);
+        HPEN op = (HPEN)SelectObject(dc, pen);
+        MoveToEx(dc, box.left + 2, box.top + (box.bottom - box.top) / 2, nullptr);
+        LineTo(dc, box.left + (box.right - box.left) / 2 - 1, box.bottom - 3);
+        LineTo(dc, box.right - 2, box.top + 2);
+        SelectObject(dc, op);
+        DeleteObject(pen);
+    }
+    SetBkMode(dc, TRANSPARENT);
+    HFONT fo = (HFONT)SelectObject(dc, g.fSmall);
+    SetTextColor(dc, theme::TEXT);
+    RECT tr = { box.right + S(6), r.top, r.right, r.bottom };
+    DrawTextW(dc, label, -1, &tr, DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+    SelectObject(dc, fo);
+}
+
+static void aceNote(const std::string& msg) {
+    g_aceNote = u8tow(msg.c_str());
+    g_aceNoteUntil = GetTickCount() + 6000;
+    if (g.hAce) InvalidateRect(g.hAce, nullptr, FALSE);
+}
+
+static void aceGenerate() {
+    wchar_t cap[1200], lrc[4200];
+    GetWindowTextW(g_hAceCap, cap, 1200);
+    GetWindowTextW(g_hAceLrc, lrc, 4200);
+    std::string caption = wtou8(cap), lyrics = wtou8(lrc);
+    if (caption.empty() && lyrics.empty() && !g_aceInstr) {
+        aceNote("need a prompt, lyrics, or INSTRUMENTAL on");
+        return;
+    }
+    auto job = mj::obj();
+    if (!caption.empty()) job->set("caption", mj::string(caption));
+    if (!lyrics.empty()) job->set("lyrics", mj::string(lyrics));
+    if (g_aceInstr) job->set("instrumental", mj::boolean(true));
+    job->set("tier", mj::string(g_aceTier ? "quality" : "fast"));
+    job->set("thinking", mj::boolean(g_aceThink));
+    job->set("offload", mj::string(wtou8(ACE_OFFS[g_aceOffIdx])));
+    if (g_aceDurIdx > 0) {
+        double d = 0;
+        if (swscanf(ACE_DURS[g_aceDurIdx], L"%lf", &d) == 1 && d > 0)
+            job->set("duration", mj::number(d));
+    }
+    std::string err;
+    if (!ace::startWorker(&err)) { aceNote("worker: " + err); return; }
+    std::string id = ace::queueJob(job);
+    if (id.empty()) { aceNote("queue write failed"); return; }
+    aceNote("queued " + id);
+    g_aceSt = ace::readStatus();
+    InvalidateRect(g.hAce, nullptr, FALSE);
+}
+
+static void aceTakeAdd(int row, bool play) {
+    if (row < 0 || row >= (int)g_aceTakes.size()) return;
+    std::wstring p = u8tow(g_aceTakes[row].file.c_str());
+    std::vector<std::wstring> paths;
+    paths.push_back(p);
+    int first = plAddFiles(paths);
+    updateListCaption();
+    if (play && first >= 0) playIndex(first);
+    else if (!play) aceNote("added to playlist");
+    InvalidateRect(g.hPlayer, nullptr, FALSE);
+}
+
+static void acePickModelsDir() {
+    IFileOpenDialog* dlg = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_IFileOpenDialog, (LPVOID*)&dlg)))
+        return;
+    DWORD opts = 0;
+    dlg->GetOptions(&opts);
+    dlg->SetOptions(opts | FOS_PICKFOLDERS);
+    std::wstring cur = ace::dirModels();
+    IShellItem* si = nullptr;
+    if (SUCCEEDED(SHCreateItemFromParsingName(cur.c_str(), nullptr, IID_IShellItem, (LPVOID*)&si))) {
+        dlg->SetFolder(si);
+        si->Release();
+    }
+    if (SUCCEEDED(dlg->Show(g.hAce))) {
+        IShellItem* res = nullptr;
+        if (SUCCEEDED(dlg->GetResult(&res))) {
+            PWSTR path = nullptr;
+            if (SUCCEEDED(res->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
+                std::wstring picked = path;
+                CoTaskMemFree(path);
+                ace::setDirs(std::wstring(), picked, std::wstring());
+                iniSetStr(L"AceModels", picked);
+                ace::stopWorker();   // next generate loads from the new folder
+                aceNote("models dir -> " + wtou8(picked));
+            }
+            res->Release();
+        }
+    }
+    dlg->Release();
+    InvalidateRect(g.hAce, nullptr, FALSE);
+}
+
+static int aceHitAt(const POINT& pt, const AceRects& R) {
+    if (PtInRect(&R.tierFast, pt)) return AH_TF;
+    if (PtInRect(&R.tierQual, pt)) return AH_TQ;
+    if (PtInRect(&R.think, pt)) return AH_THINK;
+    if (PtInRect(&R.instr, pt)) return AH_INSTR;
+    if (PtInRect(&R.durBtn, pt)) return AH_DUR;
+    if (PtInRect(&R.offBtn, pt)) return AH_OFF;
+    if (PtInRect(&R.gen, pt)) return AH_GEN;
+    if (PtInRect(&R.folder, pt)) return AH_FOLDER;
+    for (int i = 0; i < 6; i++) {
+        if (PtInRect(&R.rowAdd[i], pt)) return AH_ADD0 + i;
+        if (PtInRect(&R.rowPlay[i], pt)) return AH_PLAY0 + i;
+    }
+    for (int i = 0; i < 6; i++)
+        if (PtInRect(&R.row[i], pt)) return AH_ROW0 + i;
+    return AH_NONE;
+}
+
+static void aceClick(int h) {
+    switch (h) {
+    case AH_TF:    g_aceTier = 0; saveSettings(); break;
+    case AH_TQ:    g_aceTier = 1; saveSettings(); break;
+    case AH_THINK: g_aceThink = !g_aceThink; saveSettings(); break;
+    case AH_INSTR: g_aceInstr = !g_aceInstr; saveSettings(); break;
+    case AH_DUR:   g_aceDurIdx = (g_aceDurIdx + 1) % 6; saveSettings(); break;
+    case AH_OFF:   g_aceOffIdx = (g_aceOffIdx + 1) % 3; saveSettings(); break;
+    case AH_GEN:   aceGenerate(); break;
+    case AH_FOLDER: acePickModelsDir(); break;
+    default:
+        if (h >= AH_ROW0 && h < AH_ADD0) { g_aceSel = h - AH_ROW0; break; }
+        if (h >= AH_ADD0 && h < AH_PLAY0) { aceTakeAdd(h - AH_ADD0, false); break; }
+        if (h >= AH_PLAY0 && h < AH_PLAY0 + 6) { aceTakeAdd(h - AH_PLAY0, true); break; }
+    }
+    InvalidateRect(g.hAce, nullptr, FALSE);
+}
+
+static LRESULT CALLBACK AceProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_CREATE: {
+        HINSTANCE hi = (HINSTANCE)GetWindowLongPtrW(hwnd, GWLP_HINSTANCE);
+        g_hAceCap = CreateWindowExW(0, L"EDIT", L"",
+            WS_CHILD | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | ES_NOHIDESEL,
+            0, 0, 10, 10, hwnd, (HMENU)(INT_PTR)IDC_ACE_CAP, hi, nullptr);
+        g_hAceLrc = CreateWindowExW(0, L"EDIT", L"",
+            WS_CHILD | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | ES_NOHIDESEL,
+            0, 0, 10, 10, hwnd, (HMENU)(INT_PTR)IDC_ACE_LRC, hi, nullptr);
+        if (g_hAceCap) { ShowWindow(g_hAceCap, SW_SHOW); SetWindowPos(g_hAceCap, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
+        if (g_hAceLrc) { ShowWindow(g_hAceLrc, SW_SHOW); SetWindowPos(g_hAceLrc, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
+        acePlaceEdits();
+        SendMessageW(g_hAceCap, WM_SETFONT, (WPARAM)g.fUi, TRUE);
+        SendMessageW(g_hAceLrc, WM_SETFONT, (WPARAM)g.fUi, TRUE);
+        SetTimer(hwnd, 1, 500, nullptr);
+        return 0;
+    }
+    case WM_TIMER:
+        g_aceSt = ace::readStatus();
+        g_aceAlive = ace::workerAlive();
+        g_aceTakes = ace::scanTakes(6);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    case WM_SIZE:
+        acePlaceEdits();
+        return 0;
+    case WM_CTLCOLOREDIT: {
+        HDC dc = (HDC)wParam;
+        SetTextColor(dc, theme::TEXT);
+        SetBkColor(dc, theme::LED_BG);
+        return (LRESULT)brushFor(theme::LED_BG);
+    }
+    case WM_MOUSEMOVE: {
+        POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        AceRects R; aceRects(R);
+        int h = aceHitAt(pt, R);
+        if (h != g_aceHov) { g_aceHov = h; InvalidateRect(hwnd, nullptr, FALSE); }
+        return 0;
+    }
+    case WM_LBUTTONDOWN: {
+        SetFocus(hwnd);
+        POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        AceRects R; aceRects(R);
+        aceClick(aceHitAt(pt, R));
+        return 0;
+    }
+    case WM_LBUTTONDBLCLK: {
+        POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        AceRects R; aceRects(R);
+        int h = aceHitAt(pt, R);
+        if (h >= AH_ROW0 && h < AH_ADD0) aceTakeAdd(h - AH_ROW0, true);
+        return 0;
+    }
+    case WM_NCHITTEST: {
+        POINT sp = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        RECT wr; GetWindowRect(hwnd, &wr);
+        if (sp.y >= wr.top && sp.y < wr.top + S(16) && sp.x >= wr.left && sp.x < wr.right)
+            return HTCAPTION;
+        return HTCLIENT;
+    }
+    case WM_MOVING:
+        onSatelliteMoved(hwnd);
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        RECT cr; GetClientRect(hwnd, &cr);
+        int cw = cr.right;
+        fillR(dc, cr, theme::BG);
+        AceRects R; aceRects(R);
+        // title strip
+        RECT ts = { 0, 0, cw, S(16) };
+        fillR(dc, ts, theme::PANEL2);
+        SetBkMode(dc, TRANSPARENT);
+        HFONT fo = (HFONT)SelectObject(dc, g.fSmall);
+        SetTextColor(dc, theme::RED_HI);
+        RECT tt = { S(6), 0, cw - S(6), S(16) };
+        DrawTextW(dc, L"MEQUAVAMP ACE STUDIO", -1, &tt,
+                  DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+        SelectObject(dc, fo);
+        // tier buttons + worker LED
+        aceBtn(dc, R.tierFast, L"FAST 2B", g_aceHov == AH_TF, false, g_aceTier == 0,
+               g.fSmall, g_aceTier == 0 ? theme::TEXT : theme::TEXT_DIM);
+        aceBtn(dc, R.tierQual, L"QUALITY 4B", g_aceHov == AH_TQ, false, g_aceTier == 1,
+               g.fSmall, g_aceTier == 1 ? theme::TEXT : theme::TEXT_DIM);
+        {
+            COLORREF led = theme::RED_DIM;
+            if (g_aceAlive) {
+                const std::string& st = g_aceSt.state;
+                if (st == "generating") led = theme::LED_TXT;
+                else if (st == "loading" || st == "boot") led = theme::EMBER;
+                else if (st == "idle") led = theme::RED_HI;
+                else led = theme::EMBER;
+            }
+            int ls = S(7);
+            RECT lr = { S(246), S(26), S(246) + ls, S(26) + ls };
+            FillRect(dc, &lr, brushFor(led));
+            FrameRect(dc, &lr, brushFor(theme::RED_DIM));
+        }
+        {
+            std::wstring ledTxt;
+            if (!g_aceAlive) ledTxt = L"worker offline - press GENERATE";
+            else if (g_aceSt.state == "generating") { wchar_t b[32]; swprintf(b, 32, L"generating %d%%", g_aceSt.pct); ledTxt = b; }
+            else if (g_aceSt.state == "loading" || g_aceSt.state == "boot") ledTxt = L"loading models...";
+            else if (g_aceSt.state == "idle") ledTxt = L"ready";
+            else ledTxt = u8tow(g_aceSt.state.c_str());
+            SetBkMode(dc, TRANSPARENT);
+            fo = (HFONT)SelectObject(dc, g.fTiny);
+            SetTextColor(dc, theme::TEXT_DIM);
+            DrawTextW(dc, ledTxt.c_str(), -1, &R.ledTxt,
+                      DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
+            SelectObject(dc, fo);
+        }
+        // section labels
+        SetBkMode(dc, TRANSPARENT);
+        fo = (HFONT)SelectObject(dc, g.fTiny);
+        SetTextColor(dc, theme::TEXT_DIM);
+        RECT lb = { S(8), S(42), S(200), S(56) };
+        DrawTextW(dc, L"PROMPT", -1, &lb, DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+        lb = { S(8), S(104), S(340), S(120) };
+        DrawTextW(dc, L"LYRICS  (empty = auto)", -1, &lb, DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+        SelectObject(dc, fo);
+        // checkboxes + cycle buttons
+        aceCheck(dc, R.think, L"THINKING", g_aceThink);
+        aceCheck(dc, R.instr, L"INSTRUMENTAL", g_aceInstr);
+        {
+            wchar_t b[64];
+            swprintf(b, 64, L"DUR: %s", ACE_DURS[g_aceDurIdx]);
+            aceBtn(dc, R.durBtn, b, g_aceHov == AH_DUR, false, false, g.fTiny, theme::TEXT);
+            swprintf(b, 64, L"OFFLOAD: %s", ACE_OFFS[g_aceOffIdx]);
+            aceBtn(dc, R.offBtn, b, g_aceHov == AH_OFF, false, false, g.fTiny, theme::TEXT);
+        }
+        // GENERATE
+        aceBtn(dc, R.gen, L"GENERATE", g_aceHov == AH_GEN, false,
+               g_aceAlive && g_aceSt.state == "generating", g.fUi, theme::WHITE);
+        // progress bar
+        RECT tr = R.prog;
+        fillR(dc, tr, theme::LED_BG);
+        FrameRect(dc, &tr, brushFor(theme::RED_DIM));
+        int pw2 = R.prog.right - R.prog.left - 4;
+        int fw = (g_aceAlive && g_aceSt.pct > 0) ? pw2 * g_aceSt.pct / 100 : 0;
+        if (fw > 0) {
+            RECT fr = { R.prog.left + 2, R.prog.top + 2, R.prog.left + 2 + fw, R.prog.bottom - 2 };
+            fillR(dc, fr, theme::RED);
+        }
+        // status line
+        {
+            std::wstring statline;
+            if (!g_aceNote.empty() && GetTickCount() < g_aceNoteUntil) {
+                statline = g_aceNote;
+            } else {
+                std::wstring state = L"offline";
+                if (g_aceAlive) {
+                    const std::string& s2 = g_aceSt.state;
+                    if (s2 == "generating") state = L"GENERATING";
+                    else if (s2 == "loading") state = L"LOADING MODELS";
+                    else if (s2 == "boot") state = L"STARTING";
+                    else if (s2 == "idle") state = L"READY";
+                    else if (s2 == "error") state = L"ERROR";
+                    else state = u8tow(s2.c_str());
+                }
+                statline = state;
+                if (!g_aceSt.desc.empty()) statline += L"  ·  " + u8tow(g_aceSt.desc.c_str());
+                if (g_aceSt.pct > 0) { wchar_t b[16]; swprintf(b, 16, L" %d%%", g_aceSt.pct); statline += b; }
+                if (g_aceSt.vramMb > 0) { wchar_t b[24]; swprintf(b, 24, L" · VRAM %dMB", g_aceSt.vramMb); statline += b; }
+                if (!g_aceSt.dit.empty()) statline += L" · " + u8tow(g_aceSt.dit.c_str());
+            }
+            SetBkMode(dc, TRANSPARENT);
+            fo = (HFONT)SelectObject(dc, g.fTiny);
+            SetTextColor(dc, theme::TEXT_DIM);
+            DrawTextW(dc, statline.c_str(), -1, &R.statusLine,
+                      DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
+            SelectObject(dc, fo);
+        }
+        // takes
+        fo = (HFONT)SelectObject(dc, g.fTiny);
+        SetTextColor(dc, theme::TEXT_DIM);
+        {
+            wchar_t tb[48];
+            swprintf(tb, 48, L"TAKES (%d)", (int)g_aceTakes.size());
+            DrawTextW(dc, tb, -1, &R.takesLbl, DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+        }
+        for (int i = 0; i < 6 && i < (int)g_aceTakes.size(); i++) {
+            const ace::Take& t = g_aceTakes[i];
+            RECT rr = R.row[i];
+            fillR(dc, rr, i == g_aceSel ? theme::SEL_BG : ((i % 2) ? theme::PANEL : theme::PANEL2));
+            std::wstring line = baseNameNoExt(u8tow(t.file.c_str()));
+            if (t.duration > 0) line += L"  ·  " + fmtTime(t.duration);
+            if (t.bpm > 0) { wchar_t b[16]; swprintf(b, 16, L" · %dbpm", t.bpm); line += b; }
+            if (t.seed >= 0) { wchar_t b[24]; swprintf(b, 24, L" · seed %d", t.seed); line += b; }
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, i == g_aceSel ? theme::TEXT : theme::TEXT_DIM);
+            DrawTextW(dc, line.c_str(), -1, &rr,
+                      DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
+            aceBtn(dc, R.rowAdd[i], L"ADD", g_aceHov == AH_ADD0 + i, false, false, g.fTiny, theme::TEXT_DIM);
+            aceBtn(dc, R.rowPlay[i], L"PLAY", g_aceHov == AH_PLAY0 + i, false, false, g.fTiny, theme::TEXT_DIM);
+        }
+        SelectObject(dc, fo);
+        // folder row
+        aceBtn(dc, R.folder, L"FOLDER", g_aceHov == AH_FOLDER, false, false, g.fTiny, theme::TEXT);
+        {
+            std::wstring mdl = ace::dirModels();
+            SetBkMode(dc, TRANSPARENT);
+            fo = (HFONT)SelectObject(dc, g.fTiny);
+            SetTextColor(dc, theme::TEXT_DIM);
+            DrawTextW(dc, mdl.c_str(), -1, &R.modelsTxt,
+                      DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
+            SelectObject(dc, fo);
+        }
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+static void toggleStudio() {
+    g.aceVisible = !g.aceVisible;
+    if (g.hAce) {
+        if (g.aceVisible) {
+            ace::ensureDirs();
+            acePlaceEdits();
+            SetWindowPos(g.hAce, nullptr, g.aceX, g.aceY, ACEW, ACEH, SWP_NOZORDER | SWP_NOACTIVATE);
+            ShowWindow(g.hAce, SW_SHOW);
+            SetTimer(g.hAce, 1, 500, nullptr);
+            ace::startWorker(nullptr);  // warm the worker while the user types
+        } else {
+            KillTimer(g.hAce, 1);
+            ShowWindow(g.hAce, SW_HIDE);
+        }
+    }
+    dockFollowAll();
+    saveSettings();
+    InvalidateRect(g.hPlayer, nullptr, FALSE);
 }
 
 // ---------------------------------------------------------------------
@@ -3507,6 +4092,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     wc.lpfnWndProc = SkinsProc;
     wc.lpszClassName = L"MqvSkins";
     RegisterClassExW(&wc);
+    wc.lpfnWndProc = AceProc;
+    wc.lpszClassName = L"MqvAce";
+    RegisterClassExW(&wc);
 
     g.hPlayer = CreateWindowExW(0, L"MqvPlayer", L"MEQUAVAMP",
         WS_POPUP | WS_MINIMIZEBOX,
@@ -3544,6 +4132,17 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
         WS_POPUP | WS_MINIMIZEBOX,
         g.skinX, g.skinY, SKNW, SKNH, nullptr, nullptr, hInst, nullptr);
 
+    {   // studio: keep fully on-screen like the skins editor
+        int sw2 = GetSystemMetrics(SM_CXSCREEN), sh2 = GetSystemMetrics(SM_CYSCREEN);
+        if (g.aceX + ACEW > sw2 - 8) g.aceX = sw2 - ACEW - 8;
+        if (g.aceX < 8) g.aceX = 8;
+        if (g.aceY + ACEH > sh2 - 8) g.aceY = sh2 - ACEH - 8;
+        if (g.aceY < 8) g.aceY = 8;
+    }
+    g.hAce = CreateWindowExW(0, L"MqvAce", L"MEQUAVAMP AceStep Studio",
+        WS_POPUP | WS_MINIMIZEBOX | WS_CLIPCHILDREN,  // CLIPCHILDREN: EDIT kids survive the parent's full-client paint
+        g.aceX, g.aceY, ACEW, ACEH, nullptr, nullptr, hInst, nullptr);
+
     plLoadFrom(g.plPath);
     updateListCaption();
     applyGlobalKeys();
@@ -3567,6 +4166,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     if (g.eqVisible && g.hEq) ShowWindow(g.hEq, SW_SHOW);
     if (g.artVisible && g.hArt) ShowWindow(g.hArt, SW_SHOW);
     if (g.skinsVisible && g.hSkins) ShowWindow(g.hSkins, SW_SHOW);
+    if (g.aceVisible && g.hAce) { ShowWindow(g.hAce, SW_SHOW); SetTimer(g.hAce, 1, 500, nullptr); }
     UpdateWindow(g.hPlayer);
     dockFollowAll();  // place any docked satellites against the player
 
@@ -3579,6 +4179,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     }
 
     saveSettings();
+    ace::stopWorker();
     trayRemove();
     g.engine.shutdown();
     g_art.clear();
