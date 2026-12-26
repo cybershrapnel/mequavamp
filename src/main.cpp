@@ -5210,6 +5210,8 @@ static LRESULT CALLBACK AceProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                           cp2.x < wr2.right - wr2.left && cp2.y < wr2.bottom - wr2.top;
             AceRects R2; aceRects(R2);
             int h2 = inside ? aceHitAt(cp2, R2) : AH_NONE;
+            if (inside) g_aceTipPt = cp2;  // real cursor is authoritative —
+                                           // WM_MOUSEMOVE can coalesce/never arrive
             if (h2 != g_aceHov) {
                 g_aceHov = h2;
                 g_aceTipT = GetTickCount();
@@ -5432,6 +5434,13 @@ static void recreateScaledFonts() {
     g.fWord = makeFont(-16 * g_uiScale, L"Georgia", FW_BOLD, true);
 }
 
+// Shutdown watchdog — see the exit block in wWinMain.
+static DWORD WINAPI exitWatchdog(LPVOID) {
+    Sleep(10000);
+    logLine(L"exit: WATCHDOG fired - cleanup hung, force exit");
+    ExitProcess(0);
+}
+
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     // Single instance: a second launch would double the audio and fight over
     // the ini/playlist. If one is already running, focus it and exit.
@@ -5595,14 +5604,29 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
         DispatchMessageW(&msg);
     }
 
+    // Hard deadline: if ANY cleanup step below hangs (a stuck join, a stalled
+    // volume), the watchdog ends the process before WER records an AppHang —
+    // the user-visible "the app crashed when I closed it" scenario. 10 s is
+    // far beyond every bounded wait's sum, so it only ever fires on a real
+    // hang; a normal exit's ExitProcess(0) below kills it first.
+    CreateThread(nullptr, 0, exitWatchdog, nullptr, 0, nullptr);
+    // Per-step logging: a shutdown hang (WER AppHang 05:40) left no trace of
+    // where it stopped. Each step now logs on entry.
+    logLine(L"exit: saveSettings");
     saveSettings();
+    logLine(L"exit: web::stop");
     web::stop();
+    logLine(L"exit: dl thread");
     if (g_dl.cancel) SetEvent(g_dl.cancel);
     if (g_dlThread) { WaitForSingleObject(g_dlThread, 2000); CloseHandle(g_dlThread); g_dlThread = nullptr; }
+    logLine(L"exit: poller");
     InterlockedIncrement(&g_acePollGen);
     if (g_hAcePoll) { WaitForSingleObject(g_hAcePoll, 1500); CloseHandle(g_hAcePoll); g_hAcePoll = nullptr; }
+    logLine(L"exit: stopWorker");
     ace::stopWorker();
+    logLine(L"exit: tray");
     trayRemove();
+    logLine(L"exit: engine");
     g.engine.shutdown();
     g_art.clear();
     artGdiplusShutdown();
@@ -5616,5 +5640,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     if (g.pfTiny) DeleteObject(g.pfTiny);
     if (g.fWord) DeleteObject(g.fWord);
     logLine(L"=== exit ===");
+    ExitProcess(0);   // safety net: never outlive the log via stragglers/destructors
     return (int)msg.wParam;
 }
