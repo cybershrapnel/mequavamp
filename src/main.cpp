@@ -43,7 +43,7 @@ constexpr int ARTW = 170, ATH = 188;
 constexpr int EQ_SLIDERS = 10;
 constexpr int EQ_X0 = 8, EQ_PITCH = 20, EQ_SW = 14;
 constexpr int EQ_SY0 = 40, EQ_SH = 120;
-constexpr int ACEW = 470, ACEH = 432;           // AceStep studio window
+constexpr int ACEW = 470, ACEH = 468;           // AceStep studio window
 enum { IDC_ACE_CAP = 301, IDC_ACE_LRC = 302 };  // studio EDIT controls
 
 enum Widget { W_NONE = 0, W_PREV, W_PLAY, W_PAUSE, W_STOP, W_NEXT, W_SHUF, W_REP, W_EQ, W_PL, W_VZ, W_AA, W_SKIN, W_MAG, W_GEN, W_SIZE, W_WV, W_DRP };
@@ -165,7 +165,8 @@ static int btnBarH() { return LIST_BTN_H * g_uiScale; }
 // ---------------------------------------------------------------------
 enum { AH_NONE = 0, AH_TF, AH_TQ, AH_THINK, AH_INSTR, AH_DUR, AH_OFF, AH_GEN,
        AH_FOLDER, AH_ROW0, AH_ADD0 = AH_ROW0 + 6, AH_PLAY0 = AH_ROW0 + 12,
-       AH_ENGPY = AH_PLAY0 + 6, AH_ENGCPP, AH_SETUP, AH_WFOLDER, AH_WFAST, AH_WQUAL, AH_WCANCEL };
+       AH_ENGPY = AH_PLAY0 + 6, AH_ENGCPP, AH_SETUP, AH_WFOLDER, AH_WFAST, AH_WQUAL, AH_WCANCEL,
+       AH_XCLOSE };
 static int g_aceTier = 0;          // 0 = fast (2B turbo), 1 = quality (4B XL turbo)
 static bool g_aceThink = true;     // use the 5Hz LM (richer results, slower)
 static bool g_aceInstr = false;    // instrumental (no vocals)
@@ -183,6 +184,8 @@ static std::wstring g_aceNote;     // transient one-line note (errors, queued id
 static DWORD g_aceNoteUntil = 0;
 static const wchar_t* ACE_DURS[] = { L"AUTO", L"15", L"30", L"60", L"120", L"300" };
 static const wchar_t* ACE_OFFS[] = { L"AUTO", L"ON", L"OFF" };
+static std::vector<std::wstring> g_aceMissingNames;  // cached by the poller — paint never touches disk
+static std::wstring g_aceModelsDir;                  // cached by the poller
 static int g_aceEngine = 0;         // 0 = python worker, 1 = internal C++ engine
 static bool g_aceWizForced = false; // user opened the setup overlay manually
 static bool g_aceMissing = false;   // fast set incomplete (refreshed by the timer)
@@ -234,6 +237,65 @@ static bool aceQualitySetMissing() {
     for (auto& c : dl::qualityExtra())
         if (!dl::componentPresent(ace::dirModels(), c.name)) return true;
     return false;
+}
+
+// ---------------------------------------------------------------------------
+// Studio state poller — keeps ALL disk I/O (the models live on J:) OFF the
+// UI thread. The old WM_TIMER did ~25 file stats + a directory enumeration
+// on J: every 500 ms; any hiccup on that drive froze the window (WER
+// AppHang) and starved repaints (blank/glitching frames).
+// ---------------------------------------------------------------------------
+static CRITICAL_SECTION g_acePollCs;
+static bool g_acePollCsInit = false;
+static volatile LONG g_acePollGen = 0;   // generation: only the newest poller lives
+static HANDLE g_hAcePoll = nullptr;
+struct AcePollState {
+    ace::Status st;
+    bool alive = false;
+    std::vector<ace::Take> takes;
+    bool missing = false;
+    std::vector<std::wstring> missingNames;
+    std::wstring modelsDir;
+};
+static AcePollState g_aps;
+static void acePollLock() {
+    if (!g_acePollCsInit) { InitializeCriticalSection(&g_acePollCs); g_acePollCsInit = true; }
+    EnterCriticalSection(&g_acePollCs);
+}
+static void acePollUnlock() { LeaveCriticalSection(&g_acePollCs); }
+static DWORD WINAPI acePollFn(LPVOID pv) {
+    LONG myGen = (LONG)(LONG_PTR)pv;
+    int n = 0;
+    while (true) {
+        Sleep(400);
+        if (g_acePollGen != myGen) break;  // superseded or studio closed
+        AcePollState ns;
+        acePollLock(); ns = g_aps; acePollUnlock();  // carry takes/missing forward
+        ns.st = ace::readStatus();          // C: — cheap
+        ns.alive = ace::workerAlive();      // C:
+        ns.modelsDir = ace::dirModels();    // C: ini
+        if ((n & 3) == 0) ns.takes = ace::scanTakes(6);        // J: — every ~1.6 s
+        if ((n & 7) == 0) {                                    // J: — every ~3.2 s
+            ns.missing = false;
+            ns.missingNames.clear();
+            for (auto& c : dl::fastSet())
+                if (!dl::componentPresent(ace::dirModels(), c.name)) {
+                    ns.missing = true;
+                    ns.missingNames.push_back(c.name);
+                }
+        }
+        acePollLock(); g_aps = ns; acePollUnlock();
+        HWND ha = g.hAce;
+        if (ha && IsWindow(ha)) InvalidateRect(ha, nullptr, FALSE);
+        n++;
+    }
+    return 0;
+}
+static void acePollStart() {
+    InterlockedIncrement(&g_acePollGen);
+    LONG myGen = g_acePollGen;
+    if (g_hAcePoll) { CloseHandle(g_hAcePoll); g_hAcePoll = nullptr; }
+    g_hAcePoll = CreateThread(nullptr, 0, acePollFn, (LPVOID)(LONG_PTR)myGen, 0, nullptr);
 }
 
 static DWORD WINAPI dlThreadFn(LPVOID pv) {
@@ -4377,49 +4439,51 @@ static void agentPoll() {
 // ---------------------------------------------------------------------
 struct AceRects {
     RECT tierFast, tierQual, think, instr, durBtn, offBtn, gen, folder;
-    RECT prog, statusLine, takesLbl, modelsTxt, ledTxt;
+    RECT prog, statusLine, takesLbl, modelsTxt, ledTxt, ledBox, xClose;
     RECT engPy, engCpp, setupBtn;
     RECT wizStatus, wizNote, wizProg, wizFolder, wizFast, wizQual, wizCancel;
     RECT row[6], rowAdd[6], rowPlay[6];
 };
 
 static void aceRects(AceRects& R) {
-    R.tierFast   = { S(8),   S(20),  S(112), S(40) };
-    R.tierQual   = { S(118), S(20),  S(238), S(40) };
-    R.ledTxt     = { S(258), S(20),  S(462), S(40) };
-    R.think      = { S(8),   S(184), S(100), S(204) };
-    R.instr      = { S(352), S(106), S(462), S(120) };
-    R.durBtn     = { S(106), S(184), S(206), S(204) };
-    R.offBtn     = { S(212), S(184), S(330), S(204) };
-    R.gen        = { S(8),   S(208), S(462), S(236) };
-    R.prog       = { S(8),   S(240), S(462), S(252) };
-    R.statusLine = { S(8),   S(254), S(462), S(268) };
-    R.takesLbl   = { S(8),   S(272), S(462), S(284) };
-    R.folder     = { S(8),   S(410), S(76),  S(428) };
-    R.engPy      = { S(82),  S(410), S(136), S(428) };
-    R.engCpp     = { S(140), S(410), S(190), S(428) };
-    R.setupBtn   = { S(194), S(410), S(252), S(428) };
-    R.modelsTxt  = { S(258), S(410), S(462), S(428) };
-    R.wizStatus  = { S(12),  S(44),  S(458), S(60) };
-    R.wizFolder  = { S(12),  S(66),  S(112), S(86) };
-    R.wizFast    = { S(120), S(66),  S(244), S(86) };
-    R.wizQual    = { S(252), S(66),  S(380), S(86) };
-    R.wizCancel  = { S(388), S(66),  S(458), S(86) };
-    R.wizProg    = { S(12),  S(96),  S(458), S(108) };
-    R.wizNote    = { S(12),  S(112), S(458), S(128) };
+    R.xClose     = { S(446), S(4),   S(464), S(20) };
+    R.tierFast   = { S(8),   S(40),  S(120), S(74) };
+    R.tierQual   = { S(126), S(40),  S(238), S(74) };
+    R.ledBox     = { S(244), S(40),  S(462), S(74) };
+    R.ledTxt     = { S(262), S(40),  S(456), S(74) };
+    R.think      = { S(8),   S(220), S(118), S(240) };
+    R.instr      = { S(124), S(220), S(252), S(240) };
+    R.durBtn     = { S(8),   S(246), S(112), S(266) };
+    R.offBtn     = { S(118), S(246), S(234), S(266) };
+    R.gen        = { S(8),   S(272), S(300), S(304) };
+    R.folder     = { S(306), S(272), S(384), S(304) };
+    R.setupBtn   = { S(388), S(272), S(462), S(304) };
+    R.prog       = { S(8),   S(310), S(462), S(322) };
+    R.statusLine = { S(8),   S(324), S(462), S(338) };
+    R.takesLbl   = { S(8),   S(342), S(300), S(354) };
+    R.engPy      = { S(8),   S(444), S(58),  S(462) };
+    R.engCpp     = { S(62),  S(444), S(114), S(462) };
+    R.modelsTxt  = { S(122), S(444), S(462), S(462) };
+    R.wizStatus  = { S(12),  S(50),  S(458), S(66) };
+    R.wizFolder  = { S(12),  S(74),  S(112), S(96) };
+    R.wizFast    = { S(120), S(74),  S(252), S(96) };
+    R.wizQual    = { S(260), S(74),  S(392), S(96) };
+    R.wizCancel  = { S(400), S(74),  S(458), S(96) };
+    R.wizProg    = { S(12),  S(106), S(458), S(120) };
+    R.wizNote    = { S(12),  S(124), S(458), S(142) };
     for (int i = 0; i < 6; i++) {
-        int y = S(288) + i * S(20);
-        R.row[i]     = { S(8),   y, S(396), y + S(18) };
-        R.rowAdd[i]  = { S(400), y, S(430), y + S(18) };
-        R.rowPlay[i] = { S(434), y, S(461), y + S(18) };
+        int y = S(356) + i * S(14);
+        R.row[i]     = { S(8),   y, S(398), y + S(13) };
+        R.rowAdd[i]  = { S(402), y, S(430), y + S(13) };
+        R.rowPlay[i] = { S(434), y, S(461), y + S(13) };
     }
 }
 
 static HWND g_hAceCap = nullptr, g_hAceLrc = nullptr;
 
 static void acePlaceEdits() {
-    if (g_hAceCap) MoveWindow(g_hAceCap, S(8), S(56), S(454), S(46), TRUE);
-    if (g_hAceLrc) MoveWindow(g_hAceLrc, S(8), S(120), S(454), S(60), TRUE);
+    if (g_hAceCap) MoveWindow(g_hAceCap, S(8), S(92), S(454), S(42), TRUE);
+    if (g_hAceLrc) MoveWindow(g_hAceLrc, S(8), S(152), S(454), S(48), TRUE);
 }
 
 // EDIT children composite OVER the parent paint — hide them while the modal
@@ -4449,6 +4513,7 @@ static const wchar_t* aceTipFor(int h) {
     case AH_ENGPY:  return L"PY engine: generation runs in the Python worker (ace/worker.py)";
     case AH_ENGCPP: return L"C++ engine: generation runs inside MEQUAVAMP (native ONNX kernel - needs the onnx-internal-engine download in SETUP)";
     case AH_SETUP:  return L"SETUP: model folder and downloads - the first-run wizard";
+    case AH_XCLOSE: return L"Close the studio - reopen it with the ACE button on the player";
     case AH_WFOLDER:return L"Choose the folder for the ACE-Step models";
     case AH_WFAST:  return L"Download the fast set (~27 GB): turbo 2B DiT + LM 1.7B + VAE + text encoder";
     case AH_WQUAL:  return L"Download the quality set (~46 GB): adds the XL 4B DiT";
@@ -4552,7 +4617,7 @@ static void aceCheck(HDC dc, const RECT& r, const wchar_t* label, bool on) {
     fillR(dc, box, on ? theme::RED : theme::LED_BG);
     FrameRect(dc, &box, brushFor(theme::RED_DIM));
     if (on) {
-        HPEN pen = CreatePen(PS_SOLID, 2, theme::WHITE);
+        HPEN pen = CreatePen(PS_SOLID, 2, theme::EMBER);
         HPEN op = (HPEN)SelectObject(dc, pen);
         MoveToEx(dc, box.left + 2, box.top + (box.bottom - box.top) / 2, nullptr);
         LineTo(dc, box.left + (box.right - box.left) / 2 - 1, box.bottom - 3);
@@ -4684,6 +4749,7 @@ static void aceWizQuality() {
 }
 
 static int aceHitAt(const POINT& pt, const AceRects& R) {
+    if (PtInRect(&R.xClose, pt)) return AH_XCLOSE;
     // the setup overlay swallows everything while it is up
     DlSnap ds = dlSnapshot();
     if (ds.active || g_aceMissing || g_aceWizForced) {
@@ -4732,6 +4798,7 @@ static void aceClick(int h) {
         aceNote("engine: internal C++ (" + acecpp::backend() + ")");
         break;
     case AH_SETUP: g_aceWizForced = true; break;
+    case AH_XCLOSE: toggleStudio(); break;
     case AH_WFOLDER: acePickModelsDir(); g_aceMissing = aceFastSetMissing(); break;
     case AH_WFAST: aceWizFast(); break;
     case AH_WQUAL: aceWizQuality(); break;
@@ -4749,227 +4816,347 @@ static void aceClick(int h) {
 }
 
 // Full studio paint — shared by WM_PAINT and WM_PRINTCLIENT (probe capture).
+// Section label with a hairline running to the right edge.
+static void sectionLabel(HDC dc, const RECT& lblIn, const wchar_t* text, int cw) {
+    RECT lbl = lblIn;
+    SetBkMode(dc, TRANSPARENT);
+    HFONT fo = (HFONT)SelectObject(dc, g.fTiny);
+    SetTextColor(dc, theme::TEXT_DIM);
+    RECT m = lbl;
+    DrawTextW(dc, text, -1, &m, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+    int tw = m.right - m.left;
+    DrawTextW(dc, text, -1, &lbl, DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+    SelectObject(dc, fo);
+    HPEN pen = CreatePen(PS_SOLID, 1, theme::RED_DIM);
+    HPEN op = (HPEN)SelectObject(dc, pen);
+    int hy = (lbl.top + lbl.bottom) / 2;
+    MoveToEx(dc, lbl.left + tw + S(8), hy, nullptr);
+    LineTo(dc, cw - S(8), hy);
+    SelectObject(dc, op);
+    DeleteObject(pen);
+}
+
+// Model tier card: name + sub-label, active/hover states.
+static void aceTierCard(HDC dc, const RECT& r, const wchar_t* title, const wchar_t* sub,
+                        bool hov, bool active) {
+    RECT rr = r;
+    fillR(dc, rr, active ? theme::PANEL2 : theme::PANEL);
+    FrameRect(dc, &rr, brushFor(active ? theme::RED_HI : (hov ? theme::RED : theme::RED_DIM)));
+    SetBkMode(dc, TRANSPARENT);
+    HFONT fo = (HFONT)SelectObject(dc, g.fUi);
+    SetTextColor(dc, active ? theme::EMBER : (hov ? theme::TEXT : theme::TEXT_DIM));
+    int halfY = rr.top + (rr.bottom - rr.top) / 2;
+    RECT tr = { rr.left + S(8), rr.top + S(2), rr.right - S(6), halfY };
+    DrawTextW(dc, title, -1, &tr, DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+    SelectObject(dc, g.fTiny);
+    SetTextColor(dc, theme::TEXT_DIM);
+    RECT sr = { rr.left + S(8), halfY, rr.right - S(6), rr.bottom - S(2) };
+    DrawTextW(dc, sub, -1, &sr, DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
+    SelectObject(dc, fo);
+}
+
+// Full studio paint — shared by WM_PAINT and WM_PRINTCLIENT (probe capture).
+// Polished vampire-deck layout. ALL state comes from cached globals — the
+// poller thread does the disk I/O; paint NEVER touches disk (a J: hiccup
+// used to freeze this window mid-paint: blank frames + WER AppHang).
 static void acePaintAll(HDC dc) {
     RECT cr;
     GetClientRect(g.hAce, &cr);
     int cw = cr.right;
-        fillR(dc, cr, theme::BG);
-        AceRects R; aceRects(R);
-        // title strip
-        RECT ts = { 0, 0, cw, S(16) };
-        fillR(dc, ts, theme::PANEL2);
+    fillR(dc, cr, theme::BG);
+    AceRects R;
+    aceRects(R);
+
+    // ---- header: gradient strip, title, close ----
+    {
+        int hh = S(24);
+        for (int y = 0; y < hh; y++) {
+            int t = (hh > 1) ? (y * 255) / (hh - 1) : 0;
+            COLORREF c = RGB(
+                (GetRValue(theme::PANEL2) * (255 - t) + GetRValue(theme::BG) * t) / 255,
+                (GetGValue(theme::PANEL2) * (255 - t) + GetGValue(theme::BG) * t) / 255,
+                (GetBValue(theme::PANEL2) * (255 - t) + GetBValue(theme::BG) * t) / 255);
+            RECT ln = { 0, y, cw, y + 1 };
+            fillR(dc, ln, c);
+        }
+        RECT hl = { 0, hh, cw, hh + 1 };
+        fillR(dc, hl, theme::RED_DIM);
         SetBkMode(dc, TRANSPARENT);
-        HFONT fo = (HFONT)SelectObject(dc, g.fSmall);
+        HFONT fo = (HFONT)SelectObject(dc, g.fUi);
         SetTextColor(dc, theme::RED_HI);
-        RECT tt = { S(6), 0, cw - S(6), S(16) };
-        DrawTextW(dc, L"MEQUAVAMP ACE STUDIO", -1, &tt,
+        RECT tt = { S(8), 0, S(300), hh };
+        DrawTextW(dc, L"ACE\u00b7STEP STUDIO", -1, &tt,
                   DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT);
-        SelectObject(dc, fo);
-        // tier buttons + worker LED
-        aceBtn(dc, R.tierFast, L"FAST 2B", g_aceHov == AH_TF, false, g_aceTier == 0,
-               g.fSmall, g_aceTier == 0 ? theme::TEXT : theme::TEXT_DIM);
-        aceBtn(dc, R.tierQual, L"QUALITY 4B", g_aceHov == AH_TQ, false, g_aceTier == 1,
-               g.fSmall, g_aceTier == 1 ? theme::TEXT : theme::TEXT_DIM);
-        {
-            COLORREF led = theme::RED_DIM;
-            if (g_aceAlive) {
-                const std::string& st = g_aceSt.state;
-                if (st == "generating") led = theme::LED_TXT;
-                else if (st == "loading" || st == "boot") led = theme::EMBER;
-                else if (st == "idle") led = theme::RED_HI;
-                else led = theme::EMBER;
-            }
-            int ls = S(7);
-            RECT lr = { S(246), S(26), S(246) + ls, S(26) + ls };
-            FillRect(dc, &lr, brushFor(led));
-            FrameRect(dc, &lr, brushFor(theme::RED_DIM));
-        }
-        {
-            std::wstring ledTxt;
-            if (!g_aceAlive) ledTxt = L"worker offline - press GENERATE";
-            else if (g_aceSt.state == "generating") { wchar_t b[32]; swprintf(b, 32, L"generating %d%%", g_aceSt.pct); ledTxt = b; }
-            else if (g_aceSt.state == "loading" || g_aceSt.state == "boot") ledTxt = L"loading models...";
-            else if (g_aceSt.state == "idle") ledTxt = L"ready";
-            else ledTxt = u8tow(g_aceSt.state.c_str());
-            SetBkMode(dc, TRANSPARENT);
-            fo = (HFONT)SelectObject(dc, g.fTiny);
-            SetTextColor(dc, theme::TEXT_DIM);
-            DrawTextW(dc, ledTxt.c_str(), -1, &R.ledTxt,
-                      DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
-            SelectObject(dc, fo);
-        }
-        // section labels
-        SetBkMode(dc, TRANSPARENT);
-        fo = (HFONT)SelectObject(dc, g.fTiny);
+        SelectObject(dc, g.fTiny);
         SetTextColor(dc, theme::TEXT_DIM);
-        RECT lb = { S(8), S(42), S(200), S(56) };
-        DrawTextW(dc, L"PROMPT", -1, &lb, DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT);
-        lb = { S(8), S(104), S(340), S(120) };
-        DrawTextW(dc, L"LYRICS  (empty = auto)", -1, &lb, DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+        RECT st = { cw - S(240), 0, cw - S(28), hh };
+        DrawTextW(dc, L"neural music generation", -1, &st,
+                  DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
         SelectObject(dc, fo);
-        // checkboxes + cycle buttons
-        aceCheck(dc, R.think, L"THINKING", g_aceThink);
-        aceCheck(dc, R.instr, L"INSTRUMENTAL", g_aceInstr);
-        {
-            wchar_t b[64];
-            swprintf(b, 64, L"DUR: %s", ACE_DURS[g_aceDurIdx]);
-            aceBtn(dc, R.durBtn, b, g_aceHov == AH_DUR, false, false, g.fTiny, theme::TEXT);
-            swprintf(b, 64, L"OFFLOAD: %s", ACE_OFFS[g_aceOffIdx]);
-            aceBtn(dc, R.offBtn, b, g_aceHov == AH_OFF, false, false, g.fTiny, theme::TEXT);
+        RECT xb = R.xClose;
+        if (g_aceHov == AH_XCLOSE) fillR(dc, xb, theme::RED_DIM);
+        SetBkMode(dc, TRANSPARENT);
+        fo = (HFONT)SelectObject(dc, g.fSmall);
+        SetTextColor(dc, g_aceHov == AH_XCLOSE ? theme::WHITE : theme::TEXT_DIM);
+        DrawTextW(dc, L"\u00d7", -1, &xb,
+                  DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+        SelectObject(dc, fo);
+    }
+
+    // ---- MODEL: tier cards + worker LED ----
+    sectionLabel(dc, { S(8), S(28), S(200), S(38) }, L"MODEL", cw);
+    aceTierCard(dc, R.tierFast, L"FAST", L"2B turbo - quick drafts",
+                g_aceHov == AH_TF, g_aceTier == 0);
+    aceTierCard(dc, R.tierQual, L"QUALITY", L"4B XL turbo - richer audio",
+                g_aceHov == AH_TQ, g_aceTier == 1);
+    {
+        RECT lb2 = R.ledBox;
+        fillR(dc, lb2, theme::LED_BG);
+        FrameRect(dc, &lb2, brushFor(theme::RED_DIM));
+        COLORREF led = theme::RED_DIM;
+        if (g_aceAlive) {
+            const std::string& st = g_aceSt.state;
+            if (st == "generating") led = theme::LED_TXT;
+            else if (st == "loading" || st == "boot") led = theme::EMBER;
+            else if (st == "idle") led = theme::RED_HI;
+            else led = theme::EMBER;
         }
-        // GENERATE
-        aceBtn(dc, R.gen, L"GENERATE", g_aceHov == AH_GEN, false,
-               g_aceAlive && g_aceSt.state == "generating", g.fUi, theme::WHITE);
-        // progress bar
+        int ls = S(8);
+        int cy = (lb2.top + lb2.bottom) / 2;
+        RECT lr = { lb2.left + S(8), cy - ls / 2, lb2.left + S(8) + ls, cy + ls / 2 };
+        FillRect(dc, &lr, brushFor(led));
+        FrameRect(dc, &lr, brushFor(theme::RED_DIM));
+        std::wstring ledTxt;
+        if (!g_aceAlive) ledTxt = L"WORKER OFFLINE";
+        else if (g_aceSt.state == "generating") { wchar_t b[32]; swprintf(b, 32, L"GENERATING %d%%", g_aceSt.pct); ledTxt = b; }
+        else if (g_aceSt.state == "loading" || g_aceSt.state == "boot") ledTxt = L"LOADING MODELS";
+        else if (g_aceSt.state == "idle") ledTxt = L"READY";
+        else ledTxt = u8tow(g_aceSt.state.c_str());
+        SetBkMode(dc, TRANSPARENT);
+        HFONT fo2 = (HFONT)SelectObject(dc, g.fLed);
+        SetTextColor(dc, g_aceAlive ? theme::LED_TXT : theme::TEXT_DIM);
+        RECT lt = { lr.right + S(8), lb2.top, lb2.right - S(6), lb2.bottom };
+        DrawTextW(dc, ledTxt.c_str(), -1, &lt,
+                  DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
+        SelectObject(dc, fo2);
+    }
+
+    // ---- PROMPT / LYRICS (EDIT children; frames drawn here) ----
+    sectionLabel(dc, { S(8), S(80), S(200), S(90) }, L"PROMPT", cw);
+    RECT f1 = { S(6), S(90), S(458), S(136) };
+    FrameRect(dc, &f1, brushFor(theme::RED_DIM));
+    sectionLabel(dc, { S(8), S(140), S(340), S(150) }, L"LYRICS  (empty = auto)", cw);
+    RECT f2 = { S(6), S(150), S(458), S(202) };
+    FrameRect(dc, &f2, brushFor(theme::RED_DIM));
+
+    // ---- OPTIONS ----
+    sectionLabel(dc, { S(8), S(204), S(200), S(214) }, L"OPTIONS", cw);
+    aceCheck(dc, R.think, L"THINKING", g_aceThink);
+    aceCheck(dc, R.instr, L"INSTRUMENTAL", g_aceInstr);
+    {
+        wchar_t b[64];
+        swprintf(b, 64, L"DUR: %s", ACE_DURS[g_aceDurIdx]);
+        aceBtn(dc, R.durBtn, b, g_aceHov == AH_DUR, false, false, g.fTiny, theme::TEXT);
+        swprintf(b, 64, L"OFFLOAD: %s", ACE_OFFS[g_aceOffIdx]);
+        aceBtn(dc, R.offBtn, b, g_aceHov == AH_OFF, false, false, g.fTiny, theme::TEXT);
+    }
+
+    // ---- GENERATE row ----
+    {
+        bool genActive = g_aceAlive && g_aceSt.state == "generating";
+        bool hov = g_aceHov == AH_GEN;
+        RECT gr = R.gen;
+        fillR(dc, gr, genActive ? theme::RED : (hov ? theme::PANEL2 : theme::PANEL));
+        FrameRect(dc, &gr, brushFor(genActive || hov ? theme::RED_HI : theme::RED_DIM));
+        if (hov && !genActive) {
+            RECT gr2 = { gr.left - S(1), gr.top - S(1), gr.right + S(1), gr.bottom + S(1) };
+            FrameRect(dc, &gr2, brushFor(theme::RED_DIM));
+        }
+        SetBkMode(dc, TRANSPARENT);
+        HFONT fo4 = (HFONT)SelectObject(dc, g.fUi);
+        SetTextColor(dc, genActive ? theme::WHITE : theme::EMBER);
+        DrawTextW(dc, L"GENERATE", -1, &gr,
+                  DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+        SelectObject(dc, fo4);
+    }
+    aceBtn(dc, R.folder, L"FOLDER", g_aceHov == AH_FOLDER, false, false, g.fTiny, theme::TEXT);
+    aceBtn(dc, R.setupBtn, L"SETUP", g_aceHov == AH_SETUP, false, false, g.fTiny, theme::TEXT);
+
+    // ---- progress ----
+    {
         RECT tr = R.prog;
         fillR(dc, tr, theme::LED_BG);
         FrameRect(dc, &tr, brushFor(theme::RED_DIM));
-        int pw2 = R.prog.right - R.prog.left - 4;
+        int pw2 = tr.right - tr.left - 4;
         int fw = (g_aceAlive && g_aceSt.pct > 0) ? pw2 * g_aceSt.pct / 100 : 0;
         if (fw > 0) {
-            RECT fr = { R.prog.left + 2, R.prog.top + 2, R.prog.left + 2 + fw, R.prog.bottom - 2 };
+            RECT fr = { tr.left + 2, tr.top + 2, tr.left + 2 + fw, tr.bottom - 2 };
             fillR(dc, fr, theme::RED);
-        }
-        // status line
-        {
-            std::wstring statline;
-            if (!g_aceNote.empty() && GetTickCount() < g_aceNoteUntil) {
-                statline = g_aceNote;
-            } else {
-                std::wstring state = L"offline";
-                if (g_aceAlive) {
-                    const std::string& s2 = g_aceSt.state;
-                    if (s2 == "generating") state = L"GENERATING";
-                    else if (s2 == "loading") state = L"LOADING MODELS";
-                    else if (s2 == "boot") state = L"STARTING";
-                    else if (s2 == "idle") state = L"READY";
-                    else if (s2 == "error") state = L"ERROR";
-                    else state = u8tow(s2.c_str());
-                }
-                statline = state;
-                if (!g_aceSt.desc.empty()) statline += L"  ·  " + u8tow(g_aceSt.desc.c_str());
-                if (g_aceSt.pct > 0) { wchar_t b[16]; swprintf(b, 16, L" %d%%", g_aceSt.pct); statline += b; }
-                if (g_aceSt.vramMb > 0) { wchar_t b[24]; swprintf(b, 24, L" · VRAM %dMB", g_aceSt.vramMb); statline += b; }
-                if (!g_aceSt.dit.empty()) statline += L" · " + u8tow(g_aceSt.dit.c_str());
+            if (fw > S(4)) {
+                RECT tip = { fr.right - S(2), fr.top, fr.right, fr.bottom };
+                fillR(dc, tip, theme::EMBER);
             }
-            SetBkMode(dc, TRANSPARENT);
-            fo = (HFONT)SelectObject(dc, g.fTiny);
-            SetTextColor(dc, theme::TEXT_DIM);
-            DrawTextW(dc, statline.c_str(), -1, &R.statusLine,
-                      DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
-            SelectObject(dc, fo);
         }
-        // takes
-        fo = (HFONT)SelectObject(dc, g.fTiny);
+        wchar_t pb[8];
+        swprintf(pb, 8, L"%d%%", g_aceAlive ? g_aceSt.pct : 0);
+        SetBkMode(dc, TRANSPARENT);
+        HFONT fo5 = (HFONT)SelectObject(dc, g.fTiny);
+        SetTextColor(dc, theme::LED_TXT);
+        RECT pt2 = { tr.left, tr.top, tr.right - S(4), tr.bottom };
+        DrawTextW(dc, pb, -1, &pt2, DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
+        SelectObject(dc, fo5);
+    }
+
+    // ---- status line ----
+    {
+        std::wstring statline;
+        if (!g_aceNote.empty() && GetTickCount() < g_aceNoteUntil) {
+            statline = g_aceNote;
+        } else {
+            std::wstring state = L"offline";
+            if (g_aceAlive) {
+                const std::string& s2 = g_aceSt.state;
+                if (s2 == "generating") state = L"GENERATING";
+                else if (s2 == "loading") state = L"LOADING MODELS";
+                else if (s2 == "boot") state = L"STARTING";
+                else if (s2 == "idle") state = L"READY";
+                else if (s2 == "error") state = L"ERROR";
+                else state = u8tow(s2.c_str());
+            }
+            statline = state;
+            if (!g_aceSt.desc.empty()) statline += L"  \u00b7  " + u8tow(g_aceSt.desc.c_str());
+            if (g_aceSt.pct > 0) { wchar_t b[16]; swprintf(b, 16, L" %d%%", g_aceSt.pct); statline += b; }
+            if (g_aceSt.vramMb > 0) { wchar_t b[24]; swprintf(b, 24, L" \u00b7 VRAM %dMB", g_aceSt.vramMb); statline += b; }
+            if (!g_aceSt.dit.empty()) statline += L" \u00b7 " + u8tow(g_aceSt.dit.c_str());
+        }
+        SetBkMode(dc, TRANSPARENT);
+        HFONT fo6 = (HFONT)SelectObject(dc, g.fTiny);
         SetTextColor(dc, theme::TEXT_DIM);
-        {
-            wchar_t tb[48];
-            swprintf(tb, 48, L"TAKES (%d)", (int)g_aceTakes.size());
-            DrawTextW(dc, tb, -1, &R.takesLbl, DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+        DrawTextW(dc, statline.c_str(), -1, &R.statusLine,
+                  DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
+        SelectObject(dc, fo6);
+    }
+
+    // ---- takes ----
+    {
+        wchar_t tb[48];
+        swprintf(tb, 48, L"TAKES (%d)", (int)g_aceTakes.size());
+        sectionLabel(dc, R.takesLbl, tb, cw);
+    }
+    for (int i = 0; i < 6 && i < (int)g_aceTakes.size(); i++) {
+        const ace::Take& t = g_aceTakes[i];
+        RECT rr = R.row[i];
+        fillR(dc, rr, i == g_aceSel ? theme::SEL_BG : ((i % 2) ? theme::PANEL : theme::PANEL2));
+        if (i == g_aceSel) {
+            RECT bar = { rr.left, rr.top, rr.left + S(2), rr.bottom };
+            fillR(dc, bar, theme::RED);
         }
-        for (int i = 0; i < 6 && i < (int)g_aceTakes.size(); i++) {
-            const ace::Take& t = g_aceTakes[i];
-            RECT rr = R.row[i];
-            fillR(dc, rr, i == g_aceSel ? theme::SEL_BG : ((i % 2) ? theme::PANEL : theme::PANEL2));
-            std::wstring line = baseNameNoExt(u8tow(t.file.c_str()));
-            if (t.duration > 0) line += L"  ·  " + fmtTime(t.duration);
-            if (t.bpm > 0) { wchar_t b[16]; swprintf(b, 16, L" · %dbpm", t.bpm); line += b; }
-            if (t.seed >= 0) { wchar_t b[32]; swprintf(b, 32, L" · seed %lld", t.seed); line += b; }
+        std::wstring line = baseNameNoExt(u8tow(t.file.c_str()));
+        if (t.duration > 0) line += L"  \u00b7  " + fmtTime(t.duration);
+        if (t.bpm > 0) { wchar_t b[16]; swprintf(b, 16, L" \u00b7 %dbpm", t.bpm); line += b; }
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, i == g_aceSel ? theme::TEXT : theme::TEXT_DIM);
+        RECT tr3 = { rr.left + S(6), rr.top, rr.right - S(2), rr.bottom };
+        DrawTextW(dc, line.c_str(), -1, &tr3,
+                  DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
+        aceBtn(dc, R.rowAdd[i], L"ADD", g_aceHov == AH_ADD0 + i, false, false, g.fTiny,
+               i == g_aceSel ? theme::TEXT : theme::TEXT_DIM);
+        aceBtn(dc, R.rowPlay[i], L"PLAY", g_aceHov == AH_PLAY0 + i, false, false, g.fTiny,
+               i == g_aceSel ? theme::TEXT : theme::TEXT_DIM);
+    }
+
+    // ---- bottom: engine + models dir ----
+    aceBtn(dc, R.engPy, L"PY", g_aceHov == AH_ENGPY, false, g_aceEngine == 0, g.fTiny,
+           g_aceEngine == 0 ? theme::TEXT : theme::TEXT_DIM);
+    aceBtn(dc, R.engCpp, L"C++", g_aceHov == AH_ENGCPP, false, g_aceEngine == 1, g.fTiny,
+           g_aceEngine == 1 ? theme::TEXT : theme::TEXT_DIM);
+    {
+        SetBkMode(dc, TRANSPARENT);
+        HFONT fo7 = (HFONT)SelectObject(dc, g.fTiny);
+        SetTextColor(dc, theme::TEXT_DIM);
+        DrawTextW(dc, g_aceModelsDir.c_str(), -1, &R.modelsTxt,
+                  DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
+        SelectObject(dc, fo7);
+    }
+
+    // ---- model setup overlay (first run / manual / download active) ----
+    {
+        DlSnap ds = dlSnapshot();
+        if (ds.active || g_aceMissing || g_aceWizForced) {
+            RECT panel = { S(4), S(28), cw - S(4), cr.bottom - S(8) };
+            fillR(dc, panel, theme::PANEL2);
+            FrameRect(dc, &panel, brushFor(theme::RED_HI));
+            RECT panel2 = { panel.left + S(2), panel.top + S(2), panel.right - S(2), panel.bottom - S(2) };
+            FrameRect(dc, &panel2, brushFor(theme::RED_DIM));
             SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, i == g_aceSel ? theme::TEXT : theme::TEXT_DIM);
-            DrawTextW(dc, line.c_str(), -1, &rr,
-                      DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
-            aceBtn(dc, R.rowAdd[i], L"ADD", g_aceHov == AH_ADD0 + i, false, false, g.fTiny, theme::TEXT_DIM);
-            aceBtn(dc, R.rowPlay[i], L"PLAY", g_aceHov == AH_PLAY0 + i, false, false, g.fTiny, theme::TEXT_DIM);
-        }
-        SelectObject(dc, fo);
-        // folder + engine + setup row
-        aceBtn(dc, R.folder, L"FOLDER", g_aceHov == AH_FOLDER, false, false, g.fTiny, theme::TEXT);
-        aceBtn(dc, R.engPy, L"PY", g_aceHov == AH_ENGPY, false, g_aceEngine == 0, g.fTiny,
-               g_aceEngine == 0 ? theme::TEXT : theme::TEXT_DIM);
-        aceBtn(dc, R.engCpp, L"C++", g_aceHov == AH_ENGCPP, false, g_aceEngine == 1, g.fTiny,
-               g_aceEngine == 1 ? theme::TEXT : theme::TEXT_DIM);
-        aceBtn(dc, R.setupBtn, L"SETUP", g_aceHov == AH_SETUP, false, false, g.fTiny, theme::TEXT);
-        {
-            std::wstring mdl = ace::dirModels();
-            SetBkMode(dc, TRANSPARENT);
-            fo = (HFONT)SelectObject(dc, g.fTiny);
-            SetTextColor(dc, theme::TEXT_DIM);
-            DrawTextW(dc, mdl.c_str(), -1, &R.modelsTxt,
-                      DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
-            SelectObject(dc, fo);
-        }
-        // ---- model setup overlay (first run / manual / download active) ----
-        {
-            DlSnap ds = dlSnapshot();
-            if (ds.active || g_aceMissing || g_aceWizForced) {
-                RECT panel = { S(4), S(20), cw - S(4), cr.bottom - S(8) };
-                fillR(dc, panel, theme::PANEL2);
-                FrameRect(dc, &panel, brushFor(theme::RED_DIM));
-                SetBkMode(dc, TRANSPARENT);
-                HFONT fo2 = (HFONT)SelectObject(dc, g.fSmall);
-                SetTextColor(dc, theme::RED_HI);
-                RECT wt = { panel.left + S(8), panel.top + S(4), panel.right - S(8), panel.top + S(20) };
-                DrawTextW(dc, L"MODEL SETUP", -1, &wt,
-                          DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT);
-                fo2 = (HFONT)SelectObject(dc, g.fTiny);
-                std::wstring stat;
-                if (ds.active) {
-                    wchar_t b[192];
-                    swprintf(b, 192, L"downloading %s  %d%%", wtou8(ds.target).c_str(), ds.pct);
-                    stat = b;
-                } else if (!ds.err.empty()) {
-                    stat = L"error: " + ds.err;
-                } else if (ds.ok && !g_aceMissing) {
-                    stat = L"all models present — ready to generate";
-                } else {
-                    stat = L"missing:";
-                    for (auto& c : dl::fastSet())
-                        if (!dl::componentPresent(ace::dirModels(), c.name))
-                            stat += L" " + c.name;
-                }
-                SetTextColor(dc, (ds.active || ds.err.empty()) ? theme::TEXT : theme::RED_HI);
-                DrawTextW(dc, stat.c_str(), -1, &R.wizStatus,
-                          DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
-                if (ds.active) {
-                    std::wstring note = ds.currentFile;
-                    if (ds.bytesTotal > 0) {
-                        wchar_t b[96];
-                        swprintf(b, 96, L"   %lld / %lld MB",
-                                 ds.bytesDone / 1048576, ds.bytesTotal / 1048576);
-                        note += b;
-                    }
-                    SetTextColor(dc, theme::TEXT_DIM);
-                    DrawTextW(dc, note.c_str(), -1, &R.wizNote,
-                              DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
-                }
-                RECT tr2 = R.wizProg;
-                fillR(dc, tr2, theme::LED_BG);
-                FrameRect(dc, &tr2, brushFor(theme::RED_DIM));
-                if (ds.active && ds.bytesTotal > 0) {
-                    int pw3 = R.wizProg.right - R.wizProg.left - 4;
-                    int fw3 = (int)((long long)pw3 * ds.bytesDone / ds.bytesTotal);
-                    if (fw3 > 0) {
-                        RECT fr3 = { R.wizProg.left + 2, R.wizProg.top + 2,
-                                     R.wizProg.left + 2 + fw3, R.wizProg.bottom - 2 };
-                        fillR(dc, fr3, theme::RED);
-                    }
-                }
-                SelectObject(dc, fo2);
-                aceBtn(dc, R.wizFolder, L"CHOOSE FOLDER", g_aceHov == AH_WFOLDER, false, false,
-                       g.fTiny, theme::TEXT);
-                aceBtn(dc, R.wizFast, L"DOWNLOAD FAST", g_aceHov == AH_WFAST, false, ds.active,
-                       g.fTiny, theme::TEXT);
-                aceBtn(dc, R.wizQual, L"DOWNLOAD QUALITY", g_aceHov == AH_WQUAL, false, false,
-                       g.fTiny, theme::TEXT);
-                if (ds.active)
-                    aceBtn(dc, R.wizCancel, L"CANCEL", g_aceHov == AH_WCANCEL, false, false,
-                           g.fTiny, theme::TEXT);
-                else
-                    aceBtn(dc, R.wizCancel, L"CLOSE", g_aceHov == AH_WCANCEL, false, false,
-                           g.fTiny, theme::TEXT);
+            HFONT fo2 = (HFONT)SelectObject(dc, g.fUi);
+            SetTextColor(dc, theme::RED_HI);
+            RECT wt = { panel.left + S(10), panel.top + S(6), panel.right - S(10), panel.top + S(24) };
+            DrawTextW(dc, L"MODEL SETUP", -1, &wt,
+                      DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+            SelectObject(dc, fo2);
+            HPEN hpen = CreatePen(PS_SOLID, 1, theme::RED_DIM);
+            HPEN hop = (HPEN)SelectObject(dc, hpen);
+            MoveToEx(dc, panel.left + S(8), panel.top + S(28), nullptr);
+            LineTo(dc, panel.right - S(8), panel.top + S(28));
+            SelectObject(dc, hop);
+            DeleteObject(hpen);
+            fo2 = (HFONT)SelectObject(dc, g.fTiny);
+            std::wstring stat;
+            if (ds.active) {
+                wchar_t b[192];
+                swprintf(b, 192, L"downloading %s  %d%%", wtou8(ds.target).c_str(), ds.pct);
+                stat = b;
+            } else if (!ds.err.empty()) {
+                stat = L"error: " + ds.err;
+            } else if (ds.ok && !g_aceMissing) {
+                stat = L"all models present - ready to generate";
+            } else {
+                stat = L"missing:";
+                for (auto& nm : g_aceMissingNames) stat += L" " + nm;
             }
+            SetTextColor(dc, (ds.active || ds.err.empty()) ? theme::TEXT : theme::RED_HI);
+            DrawTextW(dc, stat.c_str(), -1, &R.wizStatus,
+                      DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
+            if (ds.active) {
+                std::wstring note = ds.currentFile;
+                if (ds.bytesTotal > 0) {
+                    wchar_t b[96];
+                    swprintf(b, 96, L"   %lld / %lld MB",
+                             ds.bytesDone / 1048576, ds.bytesTotal / 1048576);
+                    note += b;
+                }
+                SetTextColor(dc, theme::TEXT_DIM);
+                DrawTextW(dc, note.c_str(), -1, &R.wizNote,
+                          DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
+            }
+            RECT tr2 = R.wizProg;
+            fillR(dc, tr2, theme::LED_BG);
+            FrameRect(dc, &tr2, brushFor(theme::RED_DIM));
+            if (ds.active && ds.bytesTotal > 0) {
+                int pw3 = R.wizProg.right - R.wizProg.left - 4;
+                int fw3 = (int)((long long)pw3 * ds.bytesDone / ds.bytesTotal);
+                if (fw3 > 0) {
+                    RECT fr3 = { R.wizProg.left + 2, R.wizProg.top + 2,
+                                 R.wizProg.left + 2 + fw3, R.wizProg.bottom - 2 };
+                    fillR(dc, fr3, theme::RED);
+                }
+            }
+            SelectObject(dc, fo2);
+            aceBtn(dc, R.wizFolder, L"CHOOSE FOLDER", g_aceHov == AH_WFOLDER, false, false,
+                   g.fTiny, theme::TEXT);
+            aceBtn(dc, R.wizFast, L"DOWNLOAD FAST", g_aceHov == AH_WFAST, false, ds.active,
+                   g.fTiny, theme::TEXT);
+            aceBtn(dc, R.wizQual, L"DOWNLOAD QUALITY", g_aceHov == AH_WQUAL, false, false,
+                   g.fTiny, theme::TEXT);
+            if (ds.active)
+                aceBtn(dc, R.wizCancel, L"CANCEL", g_aceHov == AH_WCANCEL, false, false,
+                       g.fTiny, theme::TEXT);
+            else
+                aceBtn(dc, R.wizCancel, L"CLOSE", g_aceHov == AH_WCANCEL, false, false,
+                       g.fTiny, theme::TEXT);
         }
+    }
 }
 
 static LRESULT CALLBACK AceProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -4990,11 +5177,18 @@ static LRESULT CALLBACK AceProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         SetTimer(hwnd, 1, 500, nullptr);
         return 0;
     }
-    case WM_TIMER:
-        g_aceSt = ace::readStatus();
-        g_aceAlive = ace::workerAlive();
-        g_aceTakes = ace::scanTakes(6);
-        g_aceMissing = aceFastSetMissing();
+    case WM_TIMER: {
+        // state comes from the poller thread — zero disk I/O on the UI thread
+        AcePollState snap;
+        acePollLock();
+        snap = g_aps;
+        acePollUnlock();
+        g_aceSt = snap.st;
+        g_aceAlive = snap.alive;
+        g_aceTakes = snap.takes;
+        g_aceMissing = snap.missing;
+        g_aceMissingNames = snap.missingNames;
+        g_aceModelsDir = snap.modelsDir;
         aceUpdateChrome(hwnd);
         // tooltip: separate topmost popup window (EDIT children would
         // composite over anything painted into the studio window)
@@ -5026,6 +5220,7 @@ static LRESULT CALLBACK AceProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
+    }
     case WM_SIZE:
         acePlaceEdits();
         return 0;
@@ -5079,7 +5274,22 @@ static LRESULT CALLBACK AceProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_PAINT: {
         PAINTSTRUCT ps;
         HDC dc = BeginPaint(hwnd, &ps);
-        acePaintAll(dc);
+        // double-buffered: paint into a memory bitmap, one BitBlt —
+        // no flicker from the timer-driven repaints
+        static HDC s_mdc = nullptr;
+        static HBITMAP s_mbmp = nullptr;
+        static int s_mw = 0, s_mh = 0;
+        RECT cr2;
+        GetClientRect(hwnd, &cr2);
+        if (!s_mdc) s_mdc = CreateCompatibleDC(dc);
+        if (s_mw != cr2.right || s_mh != cr2.bottom) {
+            if (s_mbmp) DeleteObject(s_mbmp);
+            s_mbmp = CreateCompatibleBitmap(dc, cr2.right, cr2.bottom);
+            s_mw = cr2.right; s_mh = cr2.bottom;
+            SelectObject(s_mdc, s_mbmp);
+        }
+        acePaintAll(s_mdc);
+        BitBlt(dc, 0, 0, cr2.right, cr2.bottom, s_mdc, 0, 0, SRCCOPY);
         EndPaint(hwnd, &ps);
         return 0;
     }
@@ -5093,8 +5303,10 @@ static void toggleStudio() {
         if (g.aceVisible) {
             ace::ensureDirs();
             g_aceMissing = aceFastSetMissing();
+            g_aceModelsDir = ace::dirModels();
             acePlaceEdits();
             aceUpdateChrome(g.hAce);
+            acePollStart();   // background state poller — J: I/O never touches the UI thread
             SetWindowPos(g.hAce, nullptr, g.aceX, g.aceY, S(ACEW), S(ACEH), SWP_NOZORDER | SWP_NOACTIVATE);
             ShowWindow(g.hAce, SW_SHOW);
             SetTimer(g.hAce, 1, 500, nullptr);
@@ -5103,6 +5315,7 @@ static void toggleStudio() {
             KillTimer(g.hAce, 1);
             ShowWindow(g.hAce, SW_HIDE);
             aceTipHide();
+            InterlockedIncrement(&g_acePollGen);  // let the poller exit on its own
         }
     }
     dockFollowAll();
@@ -5386,6 +5599,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     web::stop();
     if (g_dl.cancel) SetEvent(g_dl.cancel);
     if (g_dlThread) { WaitForSingleObject(g_dlThread, 2000); CloseHandle(g_dlThread); g_dlThread = nullptr; }
+    InterlockedIncrement(&g_acePollGen);
+    if (g_hAcePoll) { WaitForSingleObject(g_hAcePoll, 1500); CloseHandle(g_hAcePoll); g_hAcePoll = nullptr; }
     ace::stopWorker();
     trayRemove();
     g.engine.shutdown();
