@@ -100,7 +100,15 @@ void ensureDirs() {
 
 // ------------------------------------------------------------- worker process
 bool workerAlive() {
-    if (!g_hProc) return false;
+    if (!g_hProc) {
+        // No child process: the internal C++ engine may be generating —
+        // it heartbeats through the same status.json.
+        Status st = readStatus();
+        if (st.fileOk && (nowEpoch() - st.ts) < 12.0 &&
+            (st.state == "generating" || st.state == "loading" || st.state == "boot"))
+            return true;
+        return false;
+    }
     if (WaitForSingleObject(g_hProc, 0) == WAIT_OBJECT_0) {
         CloseHandle(g_hProc);
         g_hProc = nullptr;

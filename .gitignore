@@ -12,3 +12,6 @@ test_fixtag.mp3
 testart.mp3
 test_id3_art.mp3
 .cache/
+
+# vendor runtime (copied from J:\AceStep\ort by build; Makefile/build.bat handle it)
+onnxruntime.dll

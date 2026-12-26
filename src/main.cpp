@@ -5177,6 +5177,18 @@ static LRESULT CALLBACK AceProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         SetTimer(hwnd, 1, 500, nullptr);
         return 0;
     }
+    case WM_SHOWWINDOW:
+        // Poller lifecycle follows VISIBILITY, not the toggle: the startup
+        // AceVisible restore shows the studio without going through
+        // toggleStudio — the poller must run there too (or takes/status
+        // stay frozen and the take rows are dead).
+        if (wParam) {
+            ace::ensureDirs();
+            acePollStart();
+        } else {
+            InterlockedIncrement(&g_acePollGen);  // hidden -> let it exit
+        }
+        return 0;
     case WM_TIMER: {
         // state comes from the poller thread — zero disk I/O on the UI thread
         AcePollState snap;
@@ -5623,6 +5635,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     InterlockedIncrement(&g_acePollGen);
     if (g_hAcePoll) { WaitForSingleObject(g_hAcePoll, 1500); CloseHandle(g_hAcePoll); g_hAcePoll = nullptr; }
     logLine(L"exit: stopWorker");
+    acecpp::cancel();   // let an in-flight internal-engine job unwind
     ace::stopWorker();
     logLine(L"exit: tray");
     trayRemove();

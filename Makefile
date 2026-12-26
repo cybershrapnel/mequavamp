@@ -8,7 +8,7 @@ LIBS = -lgdi32 -luser32 -lcomdlg32 -lshell32 -lole32 -lxaudio2_9 -lgdiplus -luui
 res/app_res.o: res/app.rc res/app.ico
 	$(WINDRES) res/app.rc -O coff -o res/app_res.o
 
-mequavamp.exe: $(SRC) res/app_res.o src/common.h src/engine.h src/decoders.h src/tags.h src/fft.h src/eq.h src/art.h src/ace.h src/web.h src/web_ui.h src/dl.h src/acecpp.h src/dropviz.h minimp3/minimp3.h
+mequavamp.exe: $(SRC) res/app_res.o src/common.h src/engine.h src/decoders.h src/tags.h src/fft.h src/eq.h src/art.h src/ace.h src/web.h src/web_ui.h src/dl.h src/acecpp.h src/dropviz.h src/kernel/chain.h src/kernel/ort_session.h src/kernel/tokenizer.h minimp3/minimp3.h
 	$(CXX) $(CXXFLAGS) $(SRC) res/app_res.o -o $@ $(LIBS) -mwindows
 
 clean:
