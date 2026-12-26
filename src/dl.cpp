@@ -421,4 +421,24 @@ const std::vector<Component>& optionalLMs() {
     return s;
 }
 
+const std::vector<Component>& onnxSet() {
+    static const std::vector<Component> s = {
+        { L"onnx-internal-engine", L"julianvolodia/ace-step-1.5-onnx", L"",
+          { L"dit/fp32/dit_step.onnx", L"dit/fp32/dit_step.data",
+            L"lm/lm5hz_v2_wonly8.onnx",
+            L"lm/lm5hz_v2_wonly8_part00.data",
+            L"lm/lm5hz_v2_wonly8_part01.data",
+            L"lm/lm5hz_v2_wonly8_part02.data",
+            L"lm/hints_5hz_to_25hz.onnx",
+            L"encoders/qwen3_embedding.onnx", L"encoders/qwen3_embedding.data",
+            L"encoders/condition_encoder_int8.onnx",
+            L"encoders/condition_encoder_int8.onnx.data",
+            L"vae/vae_decoder.onnx",
+            L"tokenizer/tokenizer.json", L"tokenizer/tokenizer_config.json",
+            L"lm/tokenizer/tokenizer.json", L"lm/tokenizer/tokenizer_config.json",
+            L"lm/tokenizer/chat_template.jinja" } },
+    };
+    return s;
+}
+
 }  // namespace dl

@@ -66,4 +66,11 @@ const std::vector<Component>& qualityExtra();
 // Optional alternate LM sizes.
 const std::vector<Component>& optionalLMs();
 
+// The internal C++ engine set (~14 GB): the community ONNX exports of the
+// whole ACE-Step pipeline (fp32 DiT step, wonly8 LM step, hints graph,
+// Qwen3-Embedding + int8 condition encoder, VAE decoder, tokenizers).
+// Repo is HF-only (not on ModelScope) — enumeration falls back to the
+// manifest with sizes from Content-Range.
+const std::vector<Component>& onnxSet();
+
 }  // namespace dl

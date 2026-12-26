@@ -4193,6 +4193,7 @@ static mj::Ptr cmdAcesetup(const mj::Ptr& cmd) {
         std::vector<dl::Component> all(dl::fastSet());
         all.insert(all.end(), dl::qualityExtra().begin(), dl::qualityExtra().end());
         all.insert(all.end(), dl::optionalLMs().begin(), dl::optionalLMs().end());
+        all.insert(all.end(), dl::onnxSet().begin(), dl::onnxSet().end());
         const dl::Component* found = nullptr;
         for (auto& c : all) if (c.name == wn) { found = &c; break; }
         if (!found) return errR("unknown component: " + cmd->getS("component"));
