@@ -173,6 +173,9 @@ static int g_aceDurIdx = 0;        // index into ACE_DURS (0 = auto)
 static int g_aceOffIdx = 0;        // 0 auto / 1 on / 2 off
 static int g_aceSel = -1;          // selected take row
 static int g_aceHov = AH_NONE;     // hovered studio widget
+static DWORD g_aceTipT = 0;        // hover-start tick (tooltip delay)
+static bool g_aceTipOn = false;
+static POINT g_aceTipPt = { 0, 0 };  // cursor, client coords
 static ace::Status g_aceSt;        // cached worker status (500ms timer)
 static bool g_aceAlive = false;
 static std::vector<ace::Take> g_aceTakes;
@@ -4419,6 +4422,118 @@ static void acePlaceEdits() {
     if (g_hAceLrc) MoveWindow(g_hAceLrc, S(8), S(120), S(454), S(60), TRUE);
 }
 
+// EDIT children composite OVER the parent paint — hide them while the modal
+// setup overlay is up, or the overlay renders as broken/empty boxes.
+static bool g_aceChromeOverlay = false;
+static void aceUpdateChrome(HWND hwnd) {
+    DlSnap ds = dlSnapshot();
+    bool overlay = ds.active || g_aceMissing || g_aceWizForced;
+    if (overlay == g_aceChromeOverlay) return;
+    g_aceChromeOverlay = overlay;
+    if (g_hAceCap) ShowWindow(g_hAceCap, overlay ? SW_HIDE : SW_SHOW);
+    if (g_hAceLrc) ShowWindow(g_hAceLrc, overlay ? SW_HIDE : SW_SHOW);
+    if (hwnd) InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+// hover tooltips for every studio control
+static const wchar_t* aceTipFor(int h) {
+    switch (h) {
+    case AH_TF:     return L"FAST tier: acestep-v15-turbo 2B DiT - quick drafts (~11 s for 12 s of audio on a 3060)";
+    case AH_TQ:     return L"QUALITY tier: acestep-v15-xl-turbo 4B DiT - richer audio; needs the ~19 GB XL models (SETUP > DOWNLOAD QUALITY)";
+    case AH_THINK:  return L"THINKING: run the 5 Hz language model first - better song structure and vocals, but slower. Off = DiT only";
+    case AH_INSTR:  return L"INSTRUMENTAL: generate without vocals";
+    case AH_DUR:    return L"DUR: length of the clip - AUTO lets the model choose; 15-300 = seconds";
+    case AH_OFF:    return L"OFFLOAD: move model parts between VRAM and RAM - AUTO picks the right setting for your GPU";
+    case AH_GEN:    return L"GENERATE: queue this prompt with the selected options (starts the worker on demand)";
+    case AH_FOLDER: return L"FOLDER: where the ACE-Step models live";
+    case AH_ENGPY:  return L"PY engine: generation runs in the Python worker (ace/worker.py)";
+    case AH_ENGCPP: return L"C++ engine: generation runs inside MEQUAVAMP (native ONNX kernel - needs the onnx-internal-engine download in SETUP)";
+    case AH_SETUP:  return L"SETUP: model folder and downloads - the first-run wizard";
+    case AH_WFOLDER:return L"Choose the folder for the ACE-Step models";
+    case AH_WFAST:  return L"Download the fast set (~27 GB): turbo 2B DiT + LM 1.7B + VAE + text encoder";
+    case AH_WQUAL:  return L"Download the quality set (~46 GB): adds the XL 4B DiT";
+    case AH_WCANCEL:return L"Cancel the running download, or close this panel";
+    default: break;
+    }
+    if (h >= AH_ROW0 && h < AH_ADD0) return L"Take: select it (double-click adds it to the playlist)";
+    if (h >= AH_ADD0 && h < AH_PLAY0) return L"ADD: push this take into the playlist";
+    if (h >= AH_PLAY0 && h < AH_PLAY0 + 6) return L"PLAY: play this take now";
+    return nullptr;
+}
+
+// Tooltips live in their own topmost popup window: EDIT children composite
+// OVER anything painted into the studio window, so an in-window bubble over
+// the prompt/lyrics boxes would be invisible. Click-through + no-activate.
+static HWND g_hTip = nullptr;
+static const wchar_t* g_tipText = L"";
+
+static LRESULT CALLBACK TipProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        RECT cr;
+        GetClientRect(hwnd, &cr);
+        fillR(dc, cr, theme::LED_BG);
+        FrameRect(dc, &cr, brushFor(theme::RED_DIM));
+        SetBkMode(dc, TRANSPARENT);
+        HFONT fo = (HFONT)SelectObject(dc, g.fTiny);
+        SetTextColor(dc, theme::TEXT);
+        RECT tr = { S(5), S(3), cr.right - S(5), cr.bottom - S(3) };
+        DrawTextW(dc, g_tipText, -1, &tr, DT_NOPREFIX | DT_WORDBREAK | DT_LEFT | DT_TOP);
+        SelectObject(dc, fo);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_ERASEBKGND:
+        return 1;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void aceTipHide();
+
+static void aceTipShow(const POINT& clientPt, const wchar_t* text, HWND owner) {
+    if (!text || !owner) { aceTipHide(); return; }
+    if (!g_hTip) {
+        WNDCLASSEXW wc = {};
+        wc.cbSize = sizeof(wc);
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpfnWndProc = TipProc;
+        wc.lpszClassName = L"MqvTip";
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        RegisterClassExW(&wc);
+        g_hTip = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+                                 L"MqvTip", L"", WS_POPUP,
+                                 0, 0, 10, 10, nullptr, nullptr, wc.hInstance, nullptr);
+        if (!g_hTip) return;
+    }
+    g_tipText = text;
+    HDC dc = GetDC(owner);
+    HFONT fo = (HFONT)SelectObject(dc, g.fTiny);
+    RECT m = { 0, 0, S(430), 0 };
+    DrawTextW(dc, text, -1, &m, DT_CALCRECT | DT_WORDBREAK);
+    int tw = (m.right - m.left) + S(10);
+    int th = (m.bottom - m.top) + S(8);
+    SelectObject(dc, fo);
+    ReleaseDC(owner, dc);
+    POINT sp = clientPt;
+    ClientToScreen(owner, &sp);
+    RECT wr;
+    GetWindowRect(owner, &wr);
+    int x = sp.x + S(14);
+    int y = sp.y + S(18);
+    if (x + tw > wr.right - S(2)) x = wr.right - S(2) - tw;
+    if (x < wr.left + S(2)) x = wr.left + S(2);
+    if (y + th > wr.bottom - S(2)) y = sp.y - th - S(10);
+    if (y < wr.top + S(2)) y = wr.top + S(2);
+    SetWindowPos(g_hTip, HWND_TOPMOST, x, y, tw, th, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+}
+
+static void aceTipHide() {
+    if (g_hTip) ShowWindow(g_hTip, SW_HIDE);
+}
+
 static void aceBtn(HDC dc, const RECT& rrIn, const wchar_t* label, bool hov, bool prs,
                    bool active, HFONT f, COLORREF txt) {
     RECT rr = rrIn;
@@ -4629,79 +4744,15 @@ static void aceClick(int h) {
         if (h >= AH_ADD0 && h < AH_PLAY0) { aceTakeAdd(h - AH_ADD0, false); break; }
         if (h >= AH_PLAY0 && h < AH_PLAY0 + 6) { aceTakeAdd(h - AH_PLAY0, true); break; }
     }
+    aceUpdateChrome(g.hAce);
     InvalidateRect(g.hAce, nullptr, FALSE);
 }
 
-static LRESULT CALLBACK AceProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    switch (msg) {
-    case WM_CREATE: {
-        HINSTANCE hi = (HINSTANCE)GetWindowLongPtrW(hwnd, GWLP_HINSTANCE);
-        g_hAceCap = CreateWindowExW(0, L"EDIT", L"",
-            WS_CHILD | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | ES_NOHIDESEL,
-            0, 0, 10, 10, hwnd, (HMENU)(INT_PTR)IDC_ACE_CAP, hi, nullptr);
-        g_hAceLrc = CreateWindowExW(0, L"EDIT", L"",
-            WS_CHILD | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | ES_NOHIDESEL,
-            0, 0, 10, 10, hwnd, (HMENU)(INT_PTR)IDC_ACE_LRC, hi, nullptr);
-        if (g_hAceCap) { ShowWindow(g_hAceCap, SW_SHOW); SetWindowPos(g_hAceCap, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
-        if (g_hAceLrc) { ShowWindow(g_hAceLrc, SW_SHOW); SetWindowPos(g_hAceLrc, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
-        acePlaceEdits();
-        SendMessageW(g_hAceCap, WM_SETFONT, (WPARAM)g.fUi, TRUE);
-        SendMessageW(g_hAceLrc, WM_SETFONT, (WPARAM)g.fUi, TRUE);
-        SetTimer(hwnd, 1, 500, nullptr);
-        return 0;
-    }
-    case WM_TIMER:
-        g_aceSt = ace::readStatus();
-        g_aceAlive = ace::workerAlive();
-        g_aceTakes = ace::scanTakes(6);
-        g_aceMissing = aceFastSetMissing();
-        InvalidateRect(hwnd, nullptr, FALSE);
-        return 0;
-    case WM_SIZE:
-        acePlaceEdits();
-        return 0;
-    case WM_CTLCOLOREDIT: {
-        HDC dc = (HDC)wParam;
-        SetTextColor(dc, theme::TEXT);
-        SetBkColor(dc, theme::LED_BG);
-        return (LRESULT)brushFor(theme::LED_BG);
-    }
-    case WM_MOUSEMOVE: {
-        POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
-        AceRects R; aceRects(R);
-        int h = aceHitAt(pt, R);
-        if (h != g_aceHov) { g_aceHov = h; InvalidateRect(hwnd, nullptr, FALSE); }
-        return 0;
-    }
-    case WM_LBUTTONDOWN: {
-        SetFocus(hwnd);
-        POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
-        AceRects R; aceRects(R);
-        aceClick(aceHitAt(pt, R));
-        return 0;
-    }
-    case WM_LBUTTONDBLCLK: {
-        POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
-        AceRects R; aceRects(R);
-        int h = aceHitAt(pt, R);
-        if (h >= AH_ROW0 && h < AH_ADD0) aceTakeAdd(h - AH_ROW0, true);
-        return 0;
-    }
-    case WM_NCHITTEST: {
-        POINT sp = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
-        RECT wr; GetWindowRect(hwnd, &wr);
-        if (sp.y >= wr.top && sp.y < wr.top + S(16) && sp.x >= wr.left && sp.x < wr.right)
-            return HTCAPTION;
-        return HTCLIENT;
-    }
-    case WM_MOVING:
-        onSatelliteMoved(hwnd);
-        return DefWindowProcW(hwnd, msg, wParam, lParam);
-    case WM_PAINT: {
-        PAINTSTRUCT ps;
-        HDC dc = BeginPaint(hwnd, &ps);
-        RECT cr; GetClientRect(hwnd, &cr);
-        int cw = cr.right;
+// Full studio paint — shared by WM_PAINT and WM_PRINTCLIENT (probe capture).
+static void acePaintAll(HDC dc) {
+    RECT cr;
+    GetClientRect(g.hAce, &cr);
+    int cw = cr.right;
         fillR(dc, cr, theme::BG);
         AceRects R; aceRects(R);
         // title strip
@@ -4919,6 +4970,116 @@ static LRESULT CALLBACK AceProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                            g.fTiny, theme::TEXT);
             }
         }
+}
+
+static LRESULT CALLBACK AceProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_CREATE: {
+        HINSTANCE hi = (HINSTANCE)GetWindowLongPtrW(hwnd, GWLP_HINSTANCE);
+        g_hAceCap = CreateWindowExW(0, L"EDIT", L"",
+            WS_CHILD | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | ES_NOHIDESEL,
+            0, 0, 10, 10, hwnd, (HMENU)(INT_PTR)IDC_ACE_CAP, hi, nullptr);
+        g_hAceLrc = CreateWindowExW(0, L"EDIT", L"",
+            WS_CHILD | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | ES_NOHIDESEL,
+            0, 0, 10, 10, hwnd, (HMENU)(INT_PTR)IDC_ACE_LRC, hi, nullptr);
+        if (g_hAceCap) { ShowWindow(g_hAceCap, SW_SHOW); SetWindowPos(g_hAceCap, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
+        if (g_hAceLrc) { ShowWindow(g_hAceLrc, SW_SHOW); SetWindowPos(g_hAceLrc, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
+        acePlaceEdits();
+        SendMessageW(g_hAceCap, WM_SETFONT, (WPARAM)g.fUi, TRUE);
+        SendMessageW(g_hAceLrc, WM_SETFONT, (WPARAM)g.fUi, TRUE);
+        SetTimer(hwnd, 1, 500, nullptr);
+        return 0;
+    }
+    case WM_TIMER:
+        g_aceSt = ace::readStatus();
+        g_aceAlive = ace::workerAlive();
+        g_aceTakes = ace::scanTakes(6);
+        g_aceMissing = aceFastSetMissing();
+        aceUpdateChrome(hwnd);
+        // tooltip: separate topmost popup window (EDIT children would
+        // composite over anything painted into the studio window)
+        if (g_aceHov != AH_NONE && !g_aceTipOn && GetTickCount() - g_aceTipT >= 450)
+            g_aceTipOn = true;
+        if (g_aceTipOn && g_aceHov != AH_NONE)
+            aceTipShow(g_aceTipPt, aceTipFor(g_aceHov), hwnd);
+        else
+            aceTipHide();
+        // stale-hover guard: the cursor over an EDIT child never sends the
+        // parent WM_MOUSEMOVE — re-derive hover from the real cursor
+        {
+            POINT cp2;
+            GetCursorPos(&cp2);
+            ScreenToClient(hwnd, &cp2);
+            RECT wr2;
+            GetWindowRect(hwnd, &wr2);
+            bool inside = cp2.x >= 0 && cp2.y >= 0 &&
+                          cp2.x < wr2.right - wr2.left && cp2.y < wr2.bottom - wr2.top;
+            AceRects R2; aceRects(R2);
+            int h2 = inside ? aceHitAt(cp2, R2) : AH_NONE;
+            if (h2 != g_aceHov) {
+                g_aceHov = h2;
+                g_aceTipT = GetTickCount();
+                g_aceTipOn = false;
+                aceTipHide();
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+        }
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    case WM_SIZE:
+        acePlaceEdits();
+        return 0;
+    case WM_CTLCOLOREDIT: {
+        HDC dc = (HDC)wParam;
+        SetTextColor(dc, theme::TEXT);
+        SetBkColor(dc, theme::LED_BG);
+        return (LRESULT)brushFor(theme::LED_BG);
+    }
+    case WM_MOUSEMOVE: {
+        POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        g_aceTipPt = pt;
+        AceRects R; aceRects(R);
+        int h = aceHitAt(pt, R);
+        if (h != g_aceHov) {
+            g_aceHov = h;
+            g_aceTipT = GetTickCount();
+            g_aceTipOn = false;
+            aceTipHide();
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    }
+    case WM_LBUTTONDOWN: {
+        SetFocus(hwnd);
+        POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        AceRects R; aceRects(R);
+        aceClick(aceHitAt(pt, R));
+        return 0;
+    }
+    case WM_LBUTTONDBLCLK: {
+        POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        AceRects R; aceRects(R);
+        int h = aceHitAt(pt, R);
+        if (h >= AH_ROW0 && h < AH_ADD0) aceTakeAdd(h - AH_ROW0, true);
+        return 0;
+    }
+    case WM_NCHITTEST: {
+        POINT sp = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        RECT wr; GetWindowRect(hwnd, &wr);
+        if (sp.y >= wr.top && sp.y < wr.top + S(16) && sp.x >= wr.left && sp.x < wr.right)
+            return HTCAPTION;
+        return HTCLIENT;
+    }
+    case WM_MOVING:
+        onSatelliteMoved(hwnd);
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    case WM_PRINTCLIENT:
+        acePaintAll((HDC)wParam);  // offscreen capture (PrintWindow) — z-order independent
+        return 0;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        acePaintAll(dc);
         EndPaint(hwnd, &ps);
         return 0;
     }
@@ -4933,6 +5094,7 @@ static void toggleStudio() {
             ace::ensureDirs();
             g_aceMissing = aceFastSetMissing();
             acePlaceEdits();
+            aceUpdateChrome(g.hAce);
             SetWindowPos(g.hAce, nullptr, g.aceX, g.aceY, S(ACEW), S(ACEH), SWP_NOZORDER | SWP_NOACTIVATE);
             ShowWindow(g.hAce, SW_SHOW);
             SetTimer(g.hAce, 1, 500, nullptr);
@@ -4940,6 +5102,7 @@ static void toggleStudio() {
         } else {
             KillTimer(g.hAce, 1);
             ShowWindow(g.hAce, SW_HIDE);
+            aceTipHide();
         }
     }
     dockFollowAll();
