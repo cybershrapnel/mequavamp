@@ -11,6 +11,7 @@
 #include "web.h"
 #include "dl.h"
 #include "acecpp.h"
+#include "dropviz.h"
 #include <windowsx.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -34,6 +35,8 @@
 
 constexpr int PW = 275, PH = 110;
 constexpr int VIZ_CW = 275, VIZ_CH = 64;
+constexpr int WAVE_CW = 275, WAVE_CH = 88;   // waveform visualizer window
+constexpr int DROPW = 640, DROPH = 360;        // MEGADROP shader visualizer window
 constexpr int ROW_H = 16, LIST_BTN_H = 22, LIST_HDR_H = 16;
 constexpr int EQW = 216, EQH = 180;
 constexpr int ARTW = 170, ATH = 188;
@@ -43,16 +46,16 @@ constexpr int EQ_SY0 = 40, EQ_SH = 120;
 constexpr int ACEW = 470, ACEH = 432;           // AceStep studio window
 enum { IDC_ACE_CAP = 301, IDC_ACE_LRC = 302 };  // studio EDIT controls
 
-enum Widget { W_NONE = 0, W_PREV, W_PLAY, W_PAUSE, W_STOP, W_NEXT, W_SHUF, W_REP, W_EQ, W_PL, W_VZ, W_AA, W_SKIN, W_MAG, W_GEN, W_SIZE };
+enum Widget { W_NONE = 0, W_PREV, W_PLAY, W_PAUSE, W_STOP, W_NEXT, W_SHUF, W_REP, W_EQ, W_PL, W_VZ, W_AA, W_SKIN, W_MAG, W_GEN, W_SIZE, W_WV, W_DRP };
 
 enum {
     ID_PLAYPAUSE = 1001, ID_STOP, ID_PREV, ID_NEXT, ID_ADDF, ID_ADDD,
     ID_SHUFC, ID_REPC, ID_VIZM, ID_LSTM, ID_EQM, ID_ARTM, ID_GHK, ID_EXIT,
     ID_LADD, ID_LDIR, ID_LDEL, ID_LCLR, ID_LSAVE, ID_LLOAD, ID_SKNM, ID_MAGM, ID_ACEM, ID_UISCM,
-    ID_WEBM, ID_WEBLIBM, ID_WEBGENM
+    ID_WEBM, ID_WEBLIBM, ID_WEBGENM, ID_WVIZM, ID_DRPM
 };
 
-enum { HK_NEXT = 2001, HK_PREV, HK_PLAY, HK_STOP };
+enum { HK_NEXT = 2001, HK_PREV, HK_PLAY, HK_STOP, HK_WAVE, HK_DROP };
 enum { ID_TRAY_PLAY = 1201, ID_TRAY_STOP, ID_TRAY_PREV, ID_TRAY_NEXT, ID_TRAY_SHOW, ID_TRAY_EXIT };
 
 struct PlEntry { std::wstring path, display; double dur = 0; };
@@ -66,19 +69,19 @@ struct AppState {
     std::vector<int> order;
     int orderPos = -1;
     int volume = 70;
-    bool vizVisible = false, listVisible = false, eqVisible = false, artVisible = false, skinsVisible = false, aceVisible = false;
+    bool vizVisible = false, waveVisible = false, dropVisible = false, listVisible = false, eqVisible = false, artVisible = false, skinsVisible = false, aceVisible = false;
     bool globalKeys = true;
     bool noAudio = false;
     std::wstring errMsg;
     DWORD errUntil = 0;
-    HWND hPlayer = nullptr, hList = nullptr, hViz = nullptr, hEq = nullptr, hArt = nullptr, hSkins = nullptr, hAce = nullptr;
+    HWND hPlayer = nullptr, hList = nullptr, hViz = nullptr, hVizWave = nullptr, hDrop = nullptr, hEq = nullptr, hArt = nullptr, hSkins = nullptr, hAce = nullptr;
     HFONT fLed = nullptr, fUi = nullptr, fSmall = nullptr, fWord = nullptr, fTiny = nullptr;
     HFONT pfUi = nullptr, pfSmall = nullptr, pfTiny = nullptr;  // player-only 1x set
     std::wstring iniPath, plPath;
     bool exiting = false;
     // startup geometry
     int startX = 0, startY = 0, listX = 0, listY = 0, listW = 300, listH = 300;
-    int vizX = 0, vizY = 0, eqX = 0, eqY = 0, artX = 0, artY = 0, skinX = 0, skinY = 0, aceX = 0, aceY = 0;
+    int vizX = 0, vizY = 0, waveX = 0, waveY = 0, dropX = 0, dropY = 0, dropW = DROPW, dropH = DROPH, eqX = 0, eqY = 0, artX = 0, artY = 0, skinX = 0, skinY = 0, aceX = 0, aceY = 0;
 };
 static AppState g;
 
@@ -94,6 +97,11 @@ static HANDLE g_instanceMutex = nullptr;
 // playlist drag-reorder state
 static int g_dragRow = -1;
 static bool g_dragging = false;
+// custom double-click tracking (the system's ~4px double-click distance is
+// smaller than hand jitter; the reorder capture used to swallow dblclicks)
+static DWORD g_lastClickT = 0;
+static POINT g_lastClickPt = { 0, 0 };
+static int g_lastClickIdx = -1;
 static int g_dragStartY = 0;
 static int g_dragInsert = -1;
 
@@ -120,6 +128,8 @@ static void toggleShuffle();
 static void cycleRepeat();
 static void toggleList();
 static void toggleViz();
+static void toggleWaveViz();
+static void toggleDropViz();
 static void toggleEq();
 static void toggleArt();
 static void toggleSkins();
@@ -141,7 +151,7 @@ static void agentPoll();
 // docking: satellite windows snap to the player's edges and follow it
 // ---------------------------------------------------------------------
 // dock side: 0 = free, 1 = left, 2 = right, 3 = top, 4 = bottom (vs player)
-static int g_dockList = 0, g_dockViz = 0, g_dockEq = 0, g_dockArt = 0, g_dockSkins = 0, g_dockAce = 0;
+static int g_dockList = 0, g_dockViz = 0, g_dockWave = 0, g_dockDrop = 0, g_dockEq = 0, g_dockArt = 0, g_dockSkins = 0, g_dockAce = 0;
 static bool g_magnets = true;  // magnetic sticky docking on/off
 static int g_uiScale = 1;      // satellite UI scale: 1 / 2 / 3
 static inline int S(int v) { return v * g_uiScale; }
@@ -283,6 +293,8 @@ static void aceWizCancelClick() {
 static int* dockSlotFor(HWND hwnd) {
     if (hwnd == g.hList) return &g_dockList;
     if (hwnd == g.hViz)  return &g_dockViz;
+    if (hwnd == g.hVizWave) return &g_dockWave;
+    if (hwnd == g.hDrop) return &g_dockDrop;
     if (hwnd == g.hEq)   return &g_dockEq;
     if (hwnd == g.hArt)  return &g_dockArt;
     if (hwnd == g.hSkins) return &g_dockSkins;
@@ -328,6 +340,8 @@ static void dockFollowRect(const RECT& m) {
     if (!g_magnets) return;  // magnets off: satellites stay put
     if (g.hList && g_dockList && g.listVisible) dockReposition(g.hList, g_dockList, m);
     if (g.hViz  && g_dockViz  && g.vizVisible)  dockReposition(g.hViz,  g_dockViz,  m);
+    if (g.hVizWave && g_dockWave && g.waveVisible) dockReposition(g.hVizWave, g_dockWave, m);
+    if (g.hDrop && g_dockDrop && g.dropVisible && !dropviz::isFullscreen()) dockReposition(g.hDrop, g_dockDrop, m);
     if (g.hEq   && g_dockEq   && g.eqVisible)   dockReposition(g.hEq,   g_dockEq,   m);
     if (g.hArt  && g_dockArt  && g.artVisible)  dockReposition(g.hArt,  g_dockArt,  m);
     if (g.hSkins && g_dockSkins && g.skinsVisible) dockReposition(g.hSkins, g_dockSkins, m);
@@ -358,7 +372,7 @@ static void onSatelliteMoved(HWND hwnd) {
 // Magnetic docking toggle. Off: windows move freely (no snap, no follow).
 static void toggleMagnets() {
     g_magnets = !g_magnets;
-    if (!g_magnets) { g_dockList = g_dockViz = g_dockEq = g_dockArt = g_dockSkins = 0; }
+    if (!g_magnets) { g_dockList = g_dockViz = g_dockWave = g_dockDrop = g_dockEq = g_dockArt = g_dockSkins = 0; }
     saveSettings();
     InvalidateRect(g.hPlayer, nullptr, FALSE);
 }
@@ -411,6 +425,8 @@ static void invalidateAllWindows() {
     if (g.hPlayer) InvalidateRect(g.hPlayer, nullptr, FALSE);
     if (g.hList) InvalidateRect(g.hList, nullptr, FALSE);
     if (g.hViz) InvalidateRect(g.hViz, nullptr, FALSE);
+    if (g.hVizWave) InvalidateRect(g.hVizWave, nullptr, FALSE);
+    if (g.hDrop) InvalidateRect(g.hDrop, nullptr, FALSE);
     if (g.hEq) InvalidateRect(g.hEq, nullptr, FALSE);
     if (g.hArt) InvalidateRect(g.hArt, nullptr, FALSE);
     if (g.hSkins) InvalidateRect(g.hSkins, nullptr, FALSE);
@@ -654,6 +670,22 @@ static void toggleList() {
 static void toggleViz() {
     g.vizVisible = !g.vizVisible;
     if (g.hViz) ShowWindow(g.hViz, g.vizVisible ? SW_SHOW : SW_HIDE);
+    dockFollowAll();
+    saveSettings();
+    InvalidateRect(g.hPlayer, nullptr, FALSE);
+}
+
+static void toggleWaveViz() {
+    g.waveVisible = !g.waveVisible;
+    if (g.hVizWave) ShowWindow(g.hVizWave, g.waveVisible ? SW_SHOW : SW_HIDE);
+    dockFollowAll();
+    saveSettings();
+    InvalidateRect(g.hPlayer, nullptr, FALSE);
+}
+
+static void toggleDropViz() {
+    g.dropVisible = !g.dropVisible;
+    if (g.hDrop) ShowWindow(g.hDrop, g.dropVisible ? SW_SHOW : SW_HIDE);
     dockFollowAll();
     saveSettings();
     InvalidateRect(g.hPlayer, nullptr, FALSE);
@@ -913,6 +945,8 @@ static void saveSettings() {
     iniSet(L"Repeat", g.repeat);
     iniSet(L"ListVisible", g.listVisible ? 1 : 0);
     iniSet(L"VizVisible", g.vizVisible ? 1 : 0);
+    iniSet(L"WaveVisible", g.waveVisible ? 1 : 0);
+    iniSet(L"DropVisible", g.dropVisible ? 1 : 0);
     iniSet(L"EqVisible", g.eqVisible ? 1 : 0);
     iniSet(L"ArtVisible", g.artVisible ? 1 : 0);
     iniSet(L"SkinsVisible", g.skinsVisible ? 1 : 0);
@@ -938,6 +972,18 @@ static void saveSettings() {
         iniSet(L"VX", r.left);
         iniSet(L"VY", r.top);
     }
+    if (g.hVizWave && g.waveVisible && IsWindow(g.hVizWave)) {
+        GetWindowRect(g.hVizWave, &r);
+        iniSet(L"WVX", r.left);
+        iniSet(L"WVY", r.top);
+    }
+    if (g.hDrop && g.dropVisible && !dropviz::isFullscreen() && IsWindow(g.hDrop)) {
+        GetWindowRect(g.hDrop, &r);
+        iniSet(L"DropX", r.left);
+        iniSet(L"DropY", r.top);
+        iniSet(L"DropW", (r.right - r.left) / g_uiScale);
+        iniSet(L"DropH", (r.bottom - r.top) / g_uiScale);
+    }
     if (g.hEq && g.eqVisible && IsWindow(g.hEq)) {
         GetWindowRect(g.hEq, &r);
         iniSet(L"EQX", r.left);
@@ -955,6 +1001,8 @@ static void saveSettings() {
     }
     iniSet(L"ListDock", g_dockList);
     iniSet(L"VizDock", g_dockViz);
+    iniSet(L"WaveDock", g_dockWave);
+    iniSet(L"DropDock", g_dockDrop);
     iniSet(L"EqDock", g_dockEq);
     iniSet(L"ArtDock", g_dockArt);
     iniSet(L"SkinsDock", g_dockSkins);
@@ -994,6 +1042,10 @@ static void loadSettings() {
     g.listH = 300;
     g.vizX = g.startX;
     g.vizY = g.startY - S(92);
+    g.waveX = g.startX;
+    g.waveY = g.vizY - S(WAVE_CH) - S(6);
+    g.dropX = g.startX - S(DROPW) - S(24);
+    g.dropY = g.vizY;
     g.eqX = g.startX + S(PW) + 12;
     g.eqY = g.startY;
     g.artX = g.eqX + S(EQW) + 12;
@@ -1011,6 +1063,8 @@ static void loadSettings() {
     if (g.repeat < 0 || g.repeat > 2) g.repeat = 0;
     g.listVisible = iniGet(L"ListVisible", 0) != 0;
     g.vizVisible = iniGet(L"VizVisible", 0) != 0;
+    g.waveVisible = iniGet(L"WaveVisible", 0) != 0;
+    g.dropVisible = iniGet(L"DropVisible", 0) != 0;
     g.eqVisible = iniGet(L"EqVisible", 0) != 0;
     g.artVisible = iniGet(L"ArtVisible", 0) != 0;
     g.skinsVisible = iniGet(L"SkinsVisible", 0) != 0;
@@ -1032,6 +1086,12 @@ static void loadSettings() {
     }
     int vx = iniGet(L"VX", INT_MIN), vy = iniGet(L"VY", INT_MIN);
     if (vx != INT_MIN && vy != INT_MIN) { g.vizX = vx; g.vizY = vy; }
+    int wvx = iniGet(L"WVX", INT_MIN), wvy = iniGet(L"WVY", INT_MIN);
+    if (wvx != INT_MIN && wvy != INT_MIN) { g.waveX = wvx; g.waveY = wvy; }
+    int dpx = iniGet(L"DropX", INT_MIN), dpy = iniGet(L"DropY", INT_MIN);
+    if (dpx != INT_MIN && dpy != INT_MIN) { g.dropX = dpx; g.dropY = dpy; }
+    int dpw = iniGet(L"DropW", INT_MIN), dph = iniGet(L"DropH", INT_MIN);
+    if (dpw > 200 && dph > 120) { g.dropW = dpw; g.dropH = dph; }
     int ex = iniGet(L"EQX", INT_MIN), ey = iniGet(L"EQY", INT_MIN);
     if (ex != INT_MIN && ey != INT_MIN) { g.eqX = ex; g.eqY = ey; }
     int ax = iniGet(L"AX", INT_MIN), ay = iniGet(L"AY", INT_MIN);
@@ -1040,11 +1100,15 @@ static void loadSettings() {
     if (snx != INT_MIN && sny != INT_MIN) { g.skinX = snx; g.skinY = sny; }
     g_dockList = iniGet(L"ListDock", 0);
     g_dockViz = iniGet(L"VizDock", 0);
+    g_dockWave = iniGet(L"WaveDock", 0);
+    g_dockDrop = iniGet(L"DropDock", 0);
     g_dockEq = iniGet(L"EqDock", 0);
     g_dockArt = iniGet(L"ArtDock", 0);
     g_dockSkins = iniGet(L"SkinsDock", 0);
     if (g_dockList < 0 || g_dockList > 4) g_dockList = 0;
     if (g_dockViz < 0 || g_dockViz > 4) g_dockViz = 0;
+    if (g_dockWave < 0 || g_dockWave > 4) g_dockWave = 0;
+    if (g_dockDrop < 0 || g_dockDrop > 4) g_dockDrop = 0;
     if (g_dockEq < 0 || g_dockEq > 4) g_dockEq = 0;
     if (g_dockArt < 0 || g_dockArt > 4) g_dockArt = 0;
     if (g_dockSkins < 0 || g_dockSkins > 4) g_dockSkins = 0;
@@ -1084,6 +1148,8 @@ static void applyGlobalKeys() {
         { HK_PREV, MOD_CONTROL | MOD_ALT, VK_LEFT },
         { HK_PLAY, MOD_CONTROL | MOD_ALT, 'P' },
         { HK_STOP, MOD_CONTROL | MOD_ALT, 'S' },
+        { HK_WAVE, MOD_CONTROL | MOD_ALT, 'W' },
+        { HK_DROP, MOD_CONTROL | MOD_ALT, 'D' },
     };
     for (auto& h : hks) {
         if (g.globalKeys) RegisterHotKey(g.hPlayer, h.id, h.mod, h.vk);
@@ -1096,7 +1162,7 @@ static void applyGlobalKeys() {
 // ---------------------------------------------------------------------
 struct Layout {
     RECT title;
-    RECT bAa, bEq, bPl, bVz, bSkn, bMag, bGen, bSize;
+    RECT bAa, bEq, bPl, bVz, bWv, bDrp, bSkn, bMag, bGen, bSize;
     RECT track;
     RECT bPrev, bPlay, bPause, bStop, bNext;
     RECT bShuf, bRep;
@@ -1110,9 +1176,11 @@ struct Layout {
 static Layout computeLayout() {
     Layout L;
     L.title = { 0, 0, S(PW), S(15) };
-    int bw = S(22), bh = S(12), by = S(1), gap = S(1);   // 8 title buttons must fit beside the wordmark
+    int bw = S(19), bh = S(12), by = S(1), gap = S(1);   // 10 title buttons must fit beside the wordmark
     L.bVz = { S(PW) - S(4) - bw, by, S(PW) - S(4), by + bh };
-    L.bPl = { L.bVz.left - gap - bw, by, L.bVz.left - gap, by + bh };
+    L.bWv = { L.bVz.left - gap - bw, by, L.bVz.left - gap, by + bh };
+    L.bDrp = { L.bWv.left - gap - bw, by, L.bWv.left - gap, by + bh };
+    L.bPl = { L.bDrp.left - gap - bw, by, L.bDrp.left - gap, by + bh };
     L.bEq = { L.bPl.left - gap - bw, by, L.bPl.left - gap, by + bh };
     L.bAa = { L.bEq.left - gap - bw, by, L.bEq.left - gap, by + bh };
     L.bSkn = { L.bAa.left - gap - bw, by, L.bAa.left - gap, by + bh };
@@ -1148,6 +1216,8 @@ static Widget hitWidget(POINT pt) {
     if (PtInRect(&L.bEq, pt)) return W_EQ;
     if (PtInRect(&L.bPl, pt)) return W_PL;
     if (PtInRect(&L.bVz, pt)) return W_VZ;
+    if (PtInRect(&L.bWv, pt)) return W_WV;
+    if (PtInRect(&L.bDrp, pt)) return W_DRP;
     if (PtInRect(&L.bSkn, pt)) return W_SKIN;
     if (PtInRect(&L.bMag, pt)) return W_MAG;
     if (PtInRect(&L.bGen, pt)) return W_GEN;
@@ -1170,6 +1240,8 @@ static void doWidget(int w) {
     case W_EQ: toggleEq(); break;
     case W_PL: toggleList(); break;
     case W_VZ: toggleViz(); break;
+    case W_WV: toggleWaveViz(); break;
+    case W_DRP: toggleDropViz(); break;
     case W_AA: toggleArt(); break;
     case W_SKIN: toggleSkins(); break;
     case W_MAG: toggleMagnets(); break;
@@ -1416,6 +1488,8 @@ static void drawPlayer(HDC target) {
     drawTitleBtn(dc, L.bEq, L"EQ", g_hover == W_EQ, g_press == W_EQ, g.eqVisible);
     drawTitleBtn(dc, L.bPl, L"PL", g_hover == W_PL, g_press == W_PL, g.listVisible);
     drawTitleBtn(dc, L.bVz, L"VZ", g_hover == W_VZ, g_press == W_VZ, g.vizVisible);
+    drawTitleBtn(dc, L.bWv, L"WV", g_hover == W_WV, g_press == W_WV, g.waveVisible);
+    drawTitleBtn(dc, L.bDrp, L"MD", g_hover == W_DRP, g_press == W_DRP, g.dropVisible);
     drawTitleBtn(dc, L.bSkn, L"SKN", g_hover == W_SKIN, g_press == W_SKIN, g.skinsVisible);
     drawTitleBtn(dc, L.bMag, L"MAG", g_hover == W_MAG, g_press == W_MAG, g_magnets);
     drawTitleBtn(dc, L.bGen, L"GEN", g_hover == W_GEN, g_press == W_GEN, g.aceVisible);
@@ -1610,6 +1684,8 @@ static void playerMenuCmd(int cmd) {
     case ID_SHUFC: toggleShuffle(); break;
     case ID_REPC: cycleRepeat(); break;
     case ID_VIZM: toggleViz(); break;
+    case ID_WVIZM: toggleWaveViz(); break;
+    case ID_DRPM: toggleDropViz(); break;
     case ID_LSTM: toggleList(); break;
     case ID_EQM: toggleEq(); break;
     case ID_MAGM: toggleMagnets(); break;
@@ -1725,7 +1801,8 @@ static LRESULT CALLBACK PlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         ScreenToClient(hwnd, &pt);
         Layout L = computeLayout();
         if (PtInRect(&L.bAa, pt) || PtInRect(&L.bEq, pt) ||
-            PtInRect(&L.bPl, pt) || PtInRect(&L.bVz, pt) || PtInRect(&L.bSkn, pt) ||
+            PtInRect(&L.bPl, pt) || PtInRect(&L.bVz, pt) || PtInRect(&L.bWv, pt) ||
+            PtInRect(&L.bDrp, pt) || PtInRect(&L.bSkn, pt) ||
             PtInRect(&L.bMag, pt) || PtInRect(&L.bGen, pt) ||
             PtInRect(&L.bSize, pt))
             return HTCLIENT;
@@ -1869,6 +1946,8 @@ static LRESULT CALLBACK PlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         AppendMenuW(m, MF_STRING, ID_EQM, L"&Equalizer");
         AppendMenuW(m, MF_STRING, ID_ARTM, L"Album &Art");
         AppendMenuW(m, MF_STRING, ID_VIZM, L"Visualizer");
+        AppendMenuW(m, MF_STRING, ID_WVIZM, L"Waveform visualizer");
+        AppendMenuW(m, MF_STRING, ID_DRPM, L"MEGADROP &shader visualizer");
         AppendMenuW(m, MF_STRING, ID_LSTM, L"Playlist");
         AppendMenuW(m, MF_STRING, ID_SKNM, L"&Skins...");
         AppendMenuW(m, MF_STRING, ID_MAGM, L"Magnetic &docking");
@@ -1887,6 +1966,8 @@ static LRESULT CALLBACK PlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         CheckMenuItem(m, ID_SHUFC, MF_BYCOMMAND | (g.shuffle ? MF_CHECKED : MF_UNCHECKED));
         CheckMenuItem(m, ID_REPC, MF_BYCOMMAND | (g.repeat ? MF_CHECKED : MF_UNCHECKED));
         CheckMenuItem(m, ID_VIZM, MF_BYCOMMAND | (g.vizVisible ? MF_CHECKED : MF_UNCHECKED));
+        CheckMenuItem(m, ID_WVIZM, MF_BYCOMMAND | (g.waveVisible ? MF_CHECKED : MF_UNCHECKED));
+        CheckMenuItem(m, ID_DRPM, MF_BYCOMMAND | (g.dropVisible ? MF_CHECKED : MF_UNCHECKED));
         CheckMenuItem(m, ID_LSTM, MF_BYCOMMAND | (g.listVisible ? MF_CHECKED : MF_UNCHECKED));
         CheckMenuItem(m, ID_EQM, MF_BYCOMMAND | (g.eqVisible ? MF_CHECKED : MF_UNCHECKED));
         CheckMenuItem(m, ID_SKNM, MF_BYCOMMAND | (g.skinsVisible ? MF_CHECKED : MF_UNCHECKED));
@@ -1924,6 +2005,8 @@ static LRESULT CALLBACK PlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case HK_PREV: advance(-1); return 0;
         case HK_PLAY: togglePlay(); return 0;
         case HK_STOP: stopAll(); return 0;
+        case HK_WAVE: toggleWaveViz(); return 0;
+        case HK_DROP: toggleDropViz(); return 0;
         }
         return DefWindowProcW(hwnd, msg, wp, lp);
 
@@ -2123,6 +2206,10 @@ static void paintList(HWND hwnd, HDC target) {
         if (curRow) {
             POINT pm[3] = { { tr.left - S(12), rr.top + S(4) }, { tr.left - S(12), rr.top + S(12) }, { tr.left - S(5), rr.top + S(8) } };
             polyFill(dc, pm, 3, theme::RED_HI);
+        } else if (hoverRow) {
+            // dim play cue: hovering a row shows it is double-clickable
+            POINT pm[3] = { { rr.left + S(26), rr.top + S(4) }, { rr.left + S(26), rr.top + S(12) }, { rr.left + S(33), rr.top + S(8) } };
+            polyFill(dc, pm, 3, theme::mix(theme::RED, theme::TEXT_DIM, 0.35));
         }
         DrawTextW(dc, g.pl[idx].display.c_str(), -1, &tr,
                   DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
@@ -2183,6 +2270,27 @@ static LRESULT CALLBACK ListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_NCHITTEST: {
         POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         ScreenToClient(hwnd, &pt);
+        RECT cr;
+        GetClientRect(hwnd, &cr);
+        // button-bar buttons win over the resize edges
+        int listH0 = cr.bottom - btnBarH() - hdrH();
+        if (pt.y >= listH0 + hdrH()) {
+            RECT btns[6];
+            listButtonRects(btns, cr.right, listH0 + hdrH());
+            for (int i = 0; i < 6; i++)
+                if (PtInRect(&btns[i], pt)) return HTCLIENT;
+        }
+        const int EDGE = 5;
+        bool lE = pt.x < EDGE, rE = pt.x >= cr.right - EDGE;
+        bool tE = pt.y < EDGE, bE = pt.y >= cr.bottom - EDGE;
+        if (tE && lE) return HTTOPLEFT;
+        if (tE && rE) return HTTOPRIGHT;
+        if (bE && lE) return HTBOTTOMLEFT;
+        if (bE && rE) return HTBOTTOMRIGHT;
+        if (lE) return HTLEFT;
+        if (rE) return HTRIGHT;
+        if (tE) return HTTOP;
+        if (bE) return HTBOTTOM;
         if (pt.y < hdrH()) return HTCAPTION;  // drag by the header strip
         return HTCLIENT;
     }
@@ -2198,8 +2306,8 @@ static LRESULT CALLBACK ListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_GETMINMAXINFO: {
         MINMAXINFO* mmi = (MINMAXINFO*)lp;
-        mmi->ptMinTrackSize.x = 240;
-        mmi->ptMinTrackSize.y = 140;
+        mmi->ptMinTrackSize.x = S(240);
+        mmi->ptMinTrackSize.y = S(140);
         return 0;
     }
 
@@ -2300,6 +2408,7 @@ static LRESULT CALLBACK ListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (hover != g_hoverListRow) {
             g_hoverListRow = hover;
+            SetCursor(LoadCursorW(nullptr, hover >= 0 ? IDC_HAND : IDC_ARROW));
             InvalidateRect(hwnd, nullptr, FALSE);
         }
         return 0;
@@ -2320,6 +2429,27 @@ static LRESULT CALLBACK ListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (pt.y < hdrH()) return 0;
         int idx = g.listTop + (pt.y - hdrH()) / rowH();
         if (idx >= 0 && idx < (int)g.pl.size()) {
+            POINT spt = pt;
+            ClientToScreen(hwnd, &spt);
+            DWORD now = GetTickCount();
+            bool dbl = (g_lastClickIdx == idx &&
+                        now - g_lastClickT <= GetDoubleClickTime() &&
+                        abs(spt.x - g_lastClickPt.x) <= 6 &&
+                        abs(spt.y - g_lastClickPt.y) <= 6);
+            g_lastClickT = now;
+            g_lastClickPt = spt;
+            g_lastClickIdx = idx;
+            if (dbl) {
+                // play on double-click; cancel any armed reorder drag so the
+                // row never jumps instead of playing
+                g.sel = idx;
+                g_dragRow = -1;
+                g_dragging = false;
+                if (GetCapture() == hwnd) ReleaseCapture();
+                playIndex(idx);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
             g.sel = idx;
             g_dragRow = idx;
             g_dragStartY = pt.y;
@@ -2375,7 +2505,12 @@ static LRESULT CALLBACK ListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         int listH = cr.bottom - btnBarH() - hdrH();
         if (pt.y >= hdrH() && pt.y < hdrH() + listH) {
             int idx = g.listTop + (pt.y - hdrH()) / rowH();
-            if (idx >= 0 && idx < (int)g.pl.size()) playIndex(idx);
+            if (idx >= 0 && idx < (int)g.pl.size()) {
+                g_dragRow = -1;
+                g_dragging = false;
+                if (GetCapture() == hwnd) ReleaseCapture();
+                playIndex(idx);
+            }
         }
         return 0;
     }
@@ -2475,9 +2610,18 @@ static LRESULT CALLBACK ListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
 
-    case WM_EXITSIZEMOVE:
+    case WM_EXITSIZEMOVE: {
+        // keep the 1x base size in sync so the SIZE cycle / dock reposition
+        // don't snap the window back to a stale size after a manual resize
+        RECT r;
+        GetWindowRect(hwnd, &r);
+        g.listW = (r.right - r.left) / g_uiScale;
+        g.listH = (r.bottom - r.top) / g_uiScale;
+        if (g.listW < 100) g.listW = 100;
+        if (g.listH < 100) g.listH = 100;
         onSatelliteMoved(hwnd);
         return 0;
+    }
 
     case WM_CLOSE:
         ShowWindow(hwnd, SW_HIDE);
@@ -2790,6 +2934,318 @@ static void paintEq(HDC target) {
     SelectObject(mem, oldBmp);
     DeleteObject(bmp);
     DeleteDC(mem);
+}
+
+// ---------------------------------------------------------------------
+// waveform visualizer window: time-domain scope. Runs alongside the
+// spectrum bars (both tap engine.grabSamples) — second viz, own window.
+// ---------------------------------------------------------------------
+static double g_wavePhase = 0;
+
+static void paintWave(HDC target) {
+    RECT cr;
+    GetClientRect(g.hVizWave, &cr);
+    int cw = cr.right, chh = cr.bottom;
+    if (cw <= 0 || chh <= 0) return;
+    HDC mem = CreateCompatibleDC(target);
+    HBITMAP bmp = CreateCompatibleBitmap(target, cw, chh);
+    HBITMAP oldBmp = (HBITMAP)SelectObject(mem, bmp);
+    fillGrad(mem, cr, RGB(8, 3, 4), RGB(4, 1, 2));
+    int mid = chh / 2;
+    bool live = g.engine.hasTrack() && !g.engine.isPaused();
+
+    if (!live) {
+        // standby: dim mirrored sine, same spirit as the spectrum window
+        g_wavePhase += 0.045;
+        HPEN pen = CreatePen(PS_SOLID, 1, theme::mix(theme::RED, theme::BG, 0.55));
+        HPEN old = (HPEN)SelectObject(mem, pen);
+        int prevX = 0;
+        int prevY = mid + (int)(sin(prevX * 0.03 + g_wavePhase) * 6.0);
+        for (int x = 2; x < cw; x += 2) {
+            double env = sin(3.14159265 * x / (double)cw);
+            int y = mid + (int)((sin(x * 0.03 + g_wavePhase) * 6.0
+                               + sin(x * 0.011 - g_wavePhase * 0.7) * 3.0) * env);
+            MoveToEx(mem, prevX, prevY, nullptr);
+            LineTo(mem, x, y);
+            prevX = x; prevY = y;
+        }
+        SelectObject(mem, old);
+        DeleteObject(pen);
+    } else {
+        static std::vector<float> samples;
+        g.engine.grabSamples(samples);
+        size_t n = samples.size();
+        if (n >= 2) {
+            size_t Ws = n < 1024 ? n : 1024;
+            size_t off = n - Ws;
+            // normalize with a floor so quiet passages don't explode
+            float amp = 0.05f;
+            for (size_t i = off; i < n; i++) {
+                float a = std::fabs(samples[i]);
+                if (a > amp) amp = a;
+            }
+            int hMax = mid - S(4);
+            if (hMax < 4) hMax = 4;
+            float scale = (float)hMax / amp;
+            // mirrored envelope fill (per pixel column, max-abs sample)
+            for (int x = 0; x < cw; x++) {
+                size_t i = off + (size_t)((long long)x * (long long)Ws / (long long)cw);
+                if (i >= n) i = n - 1;
+                float v = samples[i];
+                int h = (int)(std::fabs(v) * scale);
+                if (h < 1) continue;
+                if (h > hMax) h = hMax;
+                COLORREF c = theme::mix(theme::RED_DIM, theme::RED, (double)h / (double)hMax);
+                RECT col = { x, mid - h, x + 1, mid + h };
+                fillR(mem, col, c);
+            }
+            // center line
+            RECT cl = { 0, mid, cw, mid + 1 };
+            fillR(mem, cl, theme::mix(theme::RED_DIM, theme::BG, 0.35));
+            // bright signed scope trace over the fill
+            HPEN pen = CreatePen(PS_SOLID, 1, theme::RED_HI);
+            HPEN old = (HPEN)SelectObject(mem, pen);
+            int prevX = 0;
+            size_t i0 = off;
+            int prevY = mid - (int)(samples[i0] * scale);
+            if (prevY < S(2)) prevY = S(2);
+            if (prevY > chh - S(2)) prevY = chh - S(2);
+            for (int x = 1; x < cw; x++) {
+                size_t i = off + (size_t)((long long)x * (long long)Ws / (long long)cw);
+                if (i >= n) i = n - 1;
+                int y = mid - (int)(samples[i] * scale);
+                if (y < S(2)) y = S(2);
+                if (y > chh - S(2)) y = chh - S(2);
+                MoveToEx(mem, prevX, prevY, nullptr);
+                LineTo(mem, x, y);
+                prevX = x; prevY = y;
+            }
+            SelectObject(mem, old);
+            DeleteObject(pen);
+            // RMS glow strip along the bottom
+            double rms = 0;
+            for (size_t i = off; i < n; i++) rms += (double)samples[i] * samples[i];
+            rms = std::sqrt(rms / (double)Ws);
+            int gw = (int)(rms * 6.0 * cw);
+            if (gw > cw) gw = cw;
+            if (gw > 0) {
+                RECT gl = { 0, chh - S(3), gw, chh - S(1) };
+                fillR(mem, gl, theme::EMBER);
+            }
+        }
+    }
+    RECT bl = { 0, chh - 2, cw, chh };
+    fillR(mem, bl, theme::RED_DIM);
+    BitBlt(target, 0, 0, cw, chh, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+}
+
+static LRESULT CALLBACK WaveProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CREATE:
+        SetTimer(hwnd, 1, 33, nullptr);
+        return 0;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_NCHITTEST:
+        return HTCAPTION;  // the whole window drags (nothing interactive)
+    case WM_NCLBUTTONDBLCLK:
+        if (wp == HTCAPTION) { ShowWindow(hwnd, SW_MINIMIZE); return 0; }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    case WM_EXITSIZEMOVE:
+        onSatelliteMoved(hwnd);
+        return 0;
+    case WM_TIMER:
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    case WM_PRINTCLIENT:
+        paintWave((HDC)wp);  // offscreen capture (PrintWindow) — z-order independent
+        return 0;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        paintWave(dc);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_CLOSE:
+        ShowWindow(hwnd, SW_HIDE);
+        g.waveVisible = false;
+        saveSettings();
+        if (g.hPlayer) InvalidateRect(g.hPlayer, nullptr, FALSE);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// ---------------------------------------------------------------------
+// MEGADROP: shader visualizer window (dropviz engine — D3D11 + runtime
+// HLSL, feedback trails, audio-reactive, 8 presets, borderless fullscreen)
+// ---------------------------------------------------------------------
+static bool g_dropInited = false;
+static std::wstring g_dropErr;
+
+static LRESULT CALLBACK DropProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CREATE:
+        SetTimer(hwnd, 1, 16, nullptr);  // ~60 fps render tick
+        return 0;
+    case WM_TIMER: {
+        if (wp != 1) break;
+        // lazy init: the D3D device is only touched once the window is shown
+        static bool tried = false;
+        if (!g_dropInited && !tried && IsWindowVisible(hwnd)) {
+            tried = true;
+            std::string derr;
+            g_dropInited = dropviz::init(hwnd, &derr);
+            if (!g_dropInited) g_dropErr = u8tow(derr.c_str());
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        if (!g_dropInited) {
+            InvalidateRect(hwnd, nullptr, FALSE);  // GDI fallback repaint
+            break;
+        }
+        static std::vector<float> smp;
+        smp.clear();
+        if (g.engine.hasTrack() && !g.engine.isPaused()) g.engine.grabSamples(smp);
+        int rate = g.engine.rate() > 0 ? g.engine.rate() : 48000;
+        COLORREF cA = theme::RED, cB = theme::RED_HI, cC = theme::EMBER;
+        dropviz::renderFrame(hwnd, smp.data(), smp.size(), rate,
+                             0xFF000000u | (DWORD)cA, 0xFF000000u | (DWORD)cB,
+                             0xFF000000u | (DWORD)cC);
+        return 0;
+    }
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_SIZE:
+        if (g_dropInited) {
+            RECT cr;
+            GetClientRect(hwnd, &cr);
+            dropviz::resizeBuffers((UINT)cr.right, (UINT)cr.bottom);
+            if (!dropviz::isFullscreen()) {
+                g.dropW = cr.right / g_uiScale;
+                g.dropH = cr.bottom / g_uiScale;
+            }
+        }
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    case WM_GETMINMAXINFO: {
+        MINMAXINFO* mmi = (MINMAXINFO*)lp;
+        mmi->ptMinTrackSize.x = S(320);
+        mmi->ptMinTrackSize.y = S(180);
+        return 0;
+    }
+    case WM_NCHITTEST: {
+        POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        ScreenToClient(hwnd, &pt);
+        RECT cr;
+        GetClientRect(hwnd, &cr);
+        const int EDGE = 5;
+        bool lE = pt.x < EDGE, rE = pt.x >= cr.right - EDGE;
+        bool tE = pt.y < EDGE, bE = pt.y >= cr.bottom - EDGE;
+        if (tE && lE) return HTTOPLEFT;
+        if (tE && rE) return HTTOPRIGHT;
+        if (bE && lE) return HTBOTTOMLEFT;
+        if (bE && rE) return HTBOTTOMRIGHT;
+        if (lE) return HTLEFT;
+        if (rE) return HTRIGHT;
+        if (tE) return HTTOP;
+        if (bE) return HTBOTTOM;
+        if (pt.y < S(16)) return HTCAPTION;  // top strip drags (the shader OSD lives here)
+        return HTCLIENT;
+    }
+    case WM_NCLBUTTONDBLCLK:
+        if (wp == HTCAPTION) { ShowWindow(hwnd, SW_MINIMIZE); return 0; }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    case WM_LBUTTONDOWN: {
+        POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        if (pt.y >= S(16)) {
+            dropviz::nextPreset();  // click the canvas to cycle presets
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    case WM_RBUTTONUP:
+        dropviz::toggleFullscreen();
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    case WM_MOUSEWHEEL:
+        if (GET_WHEEL_DELTA_WPARAM(wp) > 0) dropviz::nextPreset();
+        else dropviz::prevPreset();
+        return 0;
+    case WM_KEYDOWN:
+        switch (wp) {
+        case 'F': case VK_F11:
+            dropviz::toggleFullscreen();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        case 'N': case VK_RIGHT: case VK_OEM_PERIOD:
+            dropviz::nextPreset();
+            return 0;
+        case 'P': case VK_LEFT: case VK_OEM_COMMA:
+            dropviz::prevPreset();
+            return 0;
+        case 'X':
+            ShowWindow(hwnd, SW_HIDE);
+            g.dropVisible = false;
+            saveSettings();
+            if (g.hPlayer) InvalidateRect(g.hPlayer, nullptr, FALSE);
+            return 0;
+        case VK_ESCAPE:
+            if (dropviz::isFullscreen()) {
+                dropviz::toggleFullscreen();
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else {
+                ShowWindow(hwnd, SW_HIDE);
+                g.dropVisible = false;
+                saveSettings();
+                if (g.hPlayer) InvalidateRect(g.hPlayer, nullptr, FALSE);
+            }
+            return 0;
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        if (!g_dropInited) {
+            // GDI fallback when no shader backend at all
+            RECT cr;
+            GetClientRect(hwnd, &cr);
+            fillGrad(dc, cr, RGB(8, 3, 4), RGB(4, 1, 2));
+            SetBkMode(dc, TRANSPARENT);
+            HFONT fo = (HFONT)SelectObject(dc, g.fUi);
+            SetTextColor(dc, theme::RED_HI);
+            RECT t1 = { 0, cr.bottom / 2 - S(20), cr.right, cr.bottom / 2 - S(4) };
+            DrawTextW(dc, L"MEGADROP: shader backend unavailable", -1, &t1,
+                      DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            SetTextColor(dc, theme::TEXT_DIM);
+            SelectObject(dc, g.fSmall);
+            RECT t2 = { S(10), cr.bottom / 2 + S(2), cr.right - S(10), cr.bottom / 2 + S(20) };
+            DrawTextW(dc, g_dropErr.c_str(), -1, &t2,
+                      DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+            SelectObject(dc, fo);
+        }
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_EXITSIZEMOVE:
+        onSatelliteMoved(hwnd);
+        return 0;
+    case WM_DESTROY:
+        dropviz::shutdown();
+        g_dropInited = false;
+        return 0;
+    case WM_CLOSE:
+        ShowWindow(hwnd, SW_HIDE);
+        g.dropVisible = false;
+        saveSettings();
+        if (g.hPlayer) InvalidateRect(g.hPlayer, nullptr, FALSE);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
 static LRESULT CALLBACK EqProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -3694,6 +4150,19 @@ static mj::Ptr cmdState(const mj::Ptr& cmd) {
     return r;
 }
 
+// ---- visualizer toggles (headless control for agents/tests) ----
+static mj::Ptr cmdWaveviz(const mj::Ptr& cmd) {
+    if (cmd->find("on")) {
+        bool want = cmd->getB("on");
+        if (want != g.waveVisible) toggleWaveViz();
+    } else {
+        toggleWaveViz();
+    }
+    auto r = okR();
+    r->set("waveVisible", mj::boolean(g.waveVisible));
+    return r;
+}
+
 // ---- AceStep engine mode + first-run model setup ----
 static mj::Ptr cmdAimode(const mj::Ptr& cmd) {
     std::string e = cmd->getS("engine");
@@ -3759,6 +4228,35 @@ static mj::Ptr cmdAcesetup(const mj::Ptr& cmd) {
     return r;
 }
 
+// ---- MEGADROP shader visualizer control ----
+static mj::Ptr cmdDropviz(const mj::Ptr& cmd) {
+    auto r = okR();
+    if (cmd->find("on")) {
+        bool want = cmd->getB("on");
+        if (want != g.dropVisible) toggleDropViz();
+    }
+    if (cmd->find("fullscreen")) {
+        bool want = cmd->getB("fullscreen");
+        if (want != dropviz::isFullscreen()) dropviz::toggleFullscreen();
+    }
+    if (cmd->find("preset")) {
+        int pr = (int)cmd->getN("preset");
+        if (pr >= 0 && pr < dropviz::presetCount()) dropviz::setPreset(pr);
+    }
+    dropviz::Status st = dropviz::status();
+    r->set("visible", mj::boolean(g.dropVisible));
+    r->set("available", mj::boolean(st.available));
+    r->set("backend", mj::string(st.backend));
+    r->set("preset", mj::number(st.preset));
+    r->set("presetCount", mj::number(st.presetCount));
+    r->set("presetName", mj::string(wtou8(std::wstring(dropviz::presetName(st.preset)))));
+    r->set("fullscreen", mj::boolean(st.fullscreen));
+    r->set("fps", mj::number(st.fps));
+    r->set("frames", mj::number((double)st.frames));
+    if (!st.error.empty()) r->set("error", mj::string(st.error));
+    return r;
+}
+
 static mj::Ptr agentExec(const mj::Ptr& cmd) {
     if (!cmd || !cmd->isObj()) return errR("command must be a JSON object");
     std::string c = cmd->getS("cmd");
@@ -3815,6 +4313,8 @@ static mj::Ptr agentExec(const mj::Ptr& cmd) {
     if (c == "state")     return cmdState(cmd);
     if (c == "aimode")    return cmdAimode(cmd);
     if (c == "acesetup")  return cmdAcesetup(cmd);
+    if (c == "dropviz")   return cmdDropviz(cmd);
+    if (c == "waveviz")   return cmdWaveviz(cmd);
     if (c == "remove" || c == "rm" || c == "del" || c == "delete") return cmdRemove(cmd);
     if (c == "sort")   return cmdSort(cmd);
     if (c == "build")  return cmdBuild(cmd);
@@ -4471,6 +4971,14 @@ static void resizeSatellites() {
         GetWindowRect(g.hViz, &r); fit(r, S(VIZ_CW), S(VIZ_CH));
         SetWindowPos(g.hViz, nullptr, r.left, r.top, S(VIZ_CW), S(VIZ_CH), SWP_NOZORDER | SWP_NOACTIVATE);
     }
+    if (g.hVizWave && IsWindow(g.hVizWave)) {
+        GetWindowRect(g.hVizWave, &r); fit(r, S(WAVE_CW), S(WAVE_CH));
+        SetWindowPos(g.hVizWave, nullptr, r.left, r.top, S(WAVE_CW), S(WAVE_CH), SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    if (g.hDrop && IsWindow(g.hDrop) && !dropviz::isFullscreen()) {
+        GetWindowRect(g.hDrop, &r); fit(r, S(g.dropW), S(g.dropH));
+        SetWindowPos(g.hDrop, nullptr, r.left, r.top, S(g.dropW), S(g.dropH), SWP_NOZORDER | SWP_NOACTIVATE);
+    }
     if (g.hEq && IsWindow(g.hEq)) {
         GetWindowRect(g.hEq, &r); fit(r, S(EQW), S(EQH));
         SetWindowPos(g.hEq, nullptr, r.left, r.top, S(EQW), S(EQH), SWP_NOZORDER | SWP_NOACTIVATE);
@@ -4595,6 +5103,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     wc.lpfnWndProc = VizProc;
     wc.lpszClassName = L"MqvViz";
     RegisterClassExW(&wc);
+    wc.lpfnWndProc = WaveProc;
+    wc.lpszClassName = L"MqvVizWave";
+    RegisterClassExW(&wc);
     wc.lpfnWndProc = EqProc;
     wc.lpszClassName = L"MqvEq";
     RegisterClassExW(&wc);
@@ -4606,6 +5117,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     RegisterClassExW(&wc);
     wc.lpfnWndProc = AceProc;
     wc.lpszClassName = L"MqvAce";
+    RegisterClassExW(&wc);
+    wc.lpfnWndProc = DropProc;
+    wc.lpszClassName = L"MqvDrop";
     RegisterClassExW(&wc);
 
     g.hPlayer = CreateWindowExW(0, L"MqvPlayer", L"MEQUAVAMP",
@@ -4624,6 +5138,15 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     g.hViz = CreateWindowExW(0, L"MqvViz", L"MEQUAVAMP Visualizer",
         WS_POPUP,
         g.vizX, g.vizY, S(VIZ_CW), S(VIZ_CH), nullptr, nullptr, hInst, nullptr);
+
+    g.hVizWave = CreateWindowExW(0, L"MqvVizWave", L"MEQUAVAMP Waveform",
+        WS_POPUP,
+        g.waveX, g.waveY, S(WAVE_CW), S(WAVE_CH), nullptr, nullptr, hInst, nullptr);
+
+    g.hDrop = CreateWindowExW(0, L"MqvDrop", L"MEQUAVAMP MEGADROP",
+        WS_POPUP,
+        g.dropX, g.dropY, S(g.dropW), S(g.dropH), nullptr, nullptr, hInst, nullptr);
+    if (g.hDrop && g.dropVisible) ShowWindow(g.hDrop, SW_SHOW);
 
     g.hEq = CreateWindowExW(0, L"MqvEq", L"MEQUAVAMP Equalizer",
         WS_POPUP | WS_MINIMIZEBOX,
@@ -4679,6 +5202,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     ShowWindow(g.hPlayer, SW_SHOW);
     if (g.listVisible && g.hList) ShowWindow(g.hList, SW_SHOW);
     if (g.vizVisible && g.hViz) ShowWindow(g.hViz, SW_SHOW);
+    if (g.waveVisible && g.hVizWave) ShowWindow(g.hVizWave, SW_SHOW);
     if (g.eqVisible && g.hEq) ShowWindow(g.hEq, SW_SHOW);
     if (g.artVisible && g.hArt) ShowWindow(g.hArt, SW_SHOW);
     if (g.skinsVisible && g.hSkins) ShowWindow(g.hSkins, SW_SHOW);

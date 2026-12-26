@@ -146,6 +146,7 @@ land in the outputs dir (ini `AceOut`, default `J:\AceStep\outputs`) as
 |---|---|---|
 | `aimode` | `engine`: "python" \| "internal" | `engine`, `available`, `backend` |
 | `acesetup` | `folder` (str), `component` (str), `set`: "fast"/"quality"/"all" | `models`, `started`, `active`, `done`, `pct`, `bytesDone`, `bytesTotal`, `current`, `error`, `modelsMissing`, `engine` |
+| `dropviz` | `on` (bool), `fullscreen` (bool), `preset` (int) | `visible`, `available`, `backend`, `preset`, `presetCount`, `presetName`, `fullscreen`, `fps`, `frames`, `error` |
 
 - The Studio carries an engine toggle (**PY** = Python worker, **C++** = the
   internal native engine) and a **SETUP** button. On first run (empty model
@@ -161,6 +162,17 @@ land in the outputs dir (ini `AceOut`, default `J:\AceStep\outputs`) as
   and generation uses the Python worker.
 - Sources: ModelScope first (no auth), HuggingFace fallback, with a
   built-in file manifest as last resort.
+
+### MEGADROP shader visualizer
+
+- The `dropviz` agent command opens/closes the MEGADROP window, toggles
+  borderless fullscreen, and switches among the 8 built-in presets
+  (BLOOD PLASMA, DEEP EMBER, SPECTRUM RINGS, RING STORM, WAVE RIBBONS,
+  VOID KALEIDOSCOPE, EMBER TUNNEL, PARTICLE FIELD). `frames`/`fps` report
+  the render loop; `backend` is `d3d11-hardware` or `d3d11-warp`.
+- In-window controls: click canvas = next preset, wheel = preset, F or
+  right-click = fullscreen, X or ESC = close, top strip drags, edges
+  resize. The shader follows the active skin's accent colors.
 
 ## Examples
 
