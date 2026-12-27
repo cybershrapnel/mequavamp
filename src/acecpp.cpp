@@ -265,6 +265,22 @@ bool queueGenerate(const mj::Ptr& params, const std::wstring& outPath, std::stri
     std::string lyrics = params ? params->getS("lyrics") : std::string();
     bool instr = params ? params->getB("instrumental", false) : false;
     if (instr) lyrics = "[Instrumental]";
+    // v1 guard: the DiT-only kernel CONDITION *** lyric text — empty lyrics
+    // (or the "[Instrumental]" marker, which this chain has no LM to interpret)
+    // condition the encoder degenerately and the VAE decodes muddy junk
+    // (verified: same degraded profile in the Python community chain too).
+    // Refuse loudly instead of shipping garbage; point at the PY engine,
+    // which runs the full pipeline (LM handles instrumental + lyrics-free).
+    if (instr || lyrics.empty()) {
+        if (err) *err = instr
+            ? "internal engine v1 (DiT-only) can't do INSTRUMENTAL yet — "
+              "the kernel conditions on lyric text and has no LM glue. "
+              "Switch ENGINE to PY for instrumental, or type lyrics for C++."
+            : "internal engine v1 (DiT-only) needs LYRIC TEXT — the LYRICS box "
+              "is empty and this chain conditions on lyrics (no LM glue yet). "
+              "Type lyrics, or switch ENGINE to PY for lyrics-free generation.";
+        return false;
+    }
     long long seed;
     if (params && params->find("seed")) seed = (long long)params->getN("seed");
     else seed = (long long)(GetTickCount64() & 0xFFFFFFFFull);  // ACE seeds are uint32

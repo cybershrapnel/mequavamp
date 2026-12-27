@@ -339,9 +339,13 @@ static DWORD WINAPI acePollFn(LPVOID pv) {
                     } while (FindNextFileW(hf, &fd));
                     FindClose(hf);
                 }
-                // PY running: the status heartbeat
-                if (ns.st.fileOk && (ns.st.state == "generating" || ns.st.state == "loading" ||
-                                     ns.st.state == "boot")) {
+                // PY running: the status heartbeat — FRESH ONLY. A stale
+                // status.json (worker died hours ago) must not phantom into
+                // the JOBS view / orchestrator.json as a running job forever
+                // (same 12 s rule workerAlive uses).
+                if (ns.st.fileOk && ((double)time(nullptr) - ns.st.ts) < 12.0 &&
+                    (ns.st.state == "generating" || ns.st.state == "loading" ||
+                     ns.st.state == "boot")) {
                     AceJobRow r;
                     r.text = ns.st.desc.empty() ? ns.st.state : ns.st.desc;
                     r.state = "generating";

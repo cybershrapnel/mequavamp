@@ -122,8 +122,11 @@ bool writeWavF32(const std::wstring& path, const float* L, const float* R,
     u16(32);            // bits
     fwrite("data", 1, 4, f);
     u32(dataBytes);
+    // Hard-clip to [-1,1] exactly like the reference chain's save_wav
+    // (np.clip): unclipped >1.0 peaks DAC-clip into distortion on playback.
+    auto clip = [](float v) { return v > 1.0f ? 1.0f : (v < -1.0f ? -1.0f : v); };
     std::vector<float> buf(n * 2);
-    for (size_t i = 0; i < n; i++) { buf[2 * i] = L[i]; buf[2 * i + 1] = R[i]; }
+    for (size_t i = 0; i < n; i++) { buf[2 * i] = clip(L[i]); buf[2 * i + 1] = clip(R[i]); }
     size_t written = fwrite(buf.data(), 4, buf.size(), f);
     fclose(f);
     if (written != buf.size()) {

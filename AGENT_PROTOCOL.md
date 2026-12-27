@@ -276,6 +276,11 @@ Coordination patterns (working reference: `tools/orchestrator_example.py`):
 
 Note: agent/web `gen` respects the Studio's engine mode (PY worker or the
 internal C++ kernel) — external apps do not need to care which runs.
+**Internal-engine v1 limit**: the DiT-only kernel conditions on lyric TEXT —
+`gen` with the internal engine requires a non-empty `lyrics` (and refuses
+`instrumental`) with a clear error instead of producing junk. Lyrics-free or
+instrumental generation → use the PY engine (full pipeline; its LM handles
+both). LM glue for the kernel is the planned phase B.
 
 ## Notes for agent authors
 
