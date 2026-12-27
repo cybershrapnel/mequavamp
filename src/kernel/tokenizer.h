@@ -45,6 +45,9 @@ public:
 private:
     std::unordered_map<std::string, int> vocab_;
     std::unordered_map<std::string, int> mergeRanks_;
+    // added_tokens (special tokens like <|endoftext|>), longest-content-first:
+    // HF matches these BEFORE BPE, so encode() must too.
+    std::vector<std::pair<std::string, int>> addedSorted_;
     uint32_t alphabet_[256] = {};
     int  eosId_ = -1;
     bool loaded_ = false;

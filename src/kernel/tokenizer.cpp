@@ -447,6 +447,13 @@ bool Tokenizer::load(const std::wstring& path, std::string* err) {
     if (!extractMerges(s, mergeRanks_)) { if (err) *err = "merges scan failed"; return false; }
     std::unordered_map<std::string, int> added;
     extractAdded(s, added);  // eos may live here instead of model.vocab
+    // sorted longest-first for pre-BPE special-token matching in encode()
+    addedSorted_.clear();
+    for (const auto& kv : added) addedSorted_.emplace_back(kv.first, kv.second);
+    std::sort(addedSorted_.begin(), addedSorted_.end(),
+              [](const std::pair<std::string, int>& a, const std::pair<std::string, int>& b) {
+                  return a.first.size() > b.first.size();
+              });
     auto it = vocab_.find("<|endoftext|>");
     if (it != vocab_.end()) eosId_ = it->second;
     else {
@@ -510,20 +517,64 @@ std::vector<long long> Tokenizer::encode(const std::string& text) const {
     std::vector<long long> ids;
     if (!loaded_) return ids;
     // NFC: pass-through (documented limitation)
-    size_t i = 0, n = text.size();
-    while (i < n) {
-        size_t j;
-        if (nextPiece(text, i, j)) {
-            bpePiece(text.substr(i, j - i), ids);
-            i = j;
-        } else {
-            // isolated: one codepoint as its own piece
-            size_t i2 = i;
-            decUtf8(text, i2);
-            bpePiece(text.substr(i, i2 - i), ids);
-            i = i2;
+    const size_t n = text.size();
+
+    // Pass 1 — HF splits the input at ADDED-TOKEN boundaries BEFORE the
+    // pre-tokenizer (the fast tokenizer's added-token split). Without this a
+    // pre-tokenizer piece like ".<|" (a non-letter/non-digit run) swallows
+    // the "<|" of "<|endoftext|>" before a per-position matcher ever sees
+    // the "<" at a piece start — fragmenting the special token. Real bug:
+    // lyrics ending in '.' tokenized to 39 ids instead of HF's 34, which
+    // changed the condition-encoder output length (119 vs 114) and garbled
+    // every generation whose lyrics ended with punctuation.
+    // Leftmost-first, non-overlapping; longest-first among alternatives
+    // (equivalent to HF's regex alternation here — none of the 26 added
+    // tokens is a prefix of another).
+    struct Span { size_t start; size_t len; int id; };
+    std::vector<Span> spans;
+    {
+        size_t i = 0;
+        while (i < n) {
+            bool matched = false;
+            for (const auto& kv : addedSorted_) {
+                if (kv.first.size() <= n - i &&
+                    text.compare(i, kv.first.size(), kv.first) == 0) {
+                    spans.push_back({i, kv.first.size(), kv.second});
+                    i += kv.first.size();
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) i++;
         }
     }
+
+    // Pass 2 — normal segments go through pre-tokenize + BPE exactly as
+    // before; added segments emit their single id.
+    auto runBpe = [&](const std::string& seg) {
+        size_t i = 0;
+        while (i < seg.size()) {
+            size_t j;
+            if (nextPiece(seg, i, j)) {
+                bpePiece(seg.substr(i, j - i), ids);
+                i = j;
+            } else {
+                // isolated: one codepoint as its own piece
+                size_t i2 = i;
+                decUtf8(seg, i2);
+                bpePiece(seg.substr(i, i2 - i), ids);
+                i = i2;
+            }
+        }
+    };
+    size_t pos = 0;
+    for (const auto& sp : spans) {
+        if (sp.start > pos) runBpe(text.substr(pos, sp.start - pos));
+        ids.push_back(sp.id);
+        pos = sp.start + sp.len;
+    }
+    if (pos < n) runBpe(text.substr(pos));
+
     ids.push_back(eosId_);
     return ids;
 }

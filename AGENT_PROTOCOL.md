@@ -282,6 +282,32 @@ internal C++ kernel) — external apps do not need to care which runs.
 instrumental generation → use the PY engine (full pipeline; its LM handles
 both). LM glue for the kernel is the planned phase B.
 
+**Internal-engine parity (2026-12-27)**: the kernel now reproduces the real
+ACE-Step pipeline at fp32 epsilon — captured real run (seed 42, turbo 2B,
+10 s) vs kernel with the same injected noise: **audio corr 1.000000,
+rel 7.5e-6**, all 8 DiT steps matching ~1e-6. Requirements for parity:
+
+- **Real conditioning templates**: text = `SFT_GEN_PROMPT` (instruction +
+  caption + metas + `<|endoftext|>`, ≤256 tokens); lyrics =
+  `# Languages\n{lang}\n\n# Lyric\n{lyrics}<|endoftext|>` (≤2048) run through
+  the **embedding table only** (`embed_tokens`, kit `verify/qwen3_embed.bin`).
+- **fp32 condition encoder REQUIRED**: `encoders/condition_encoder.onnx`
+  (+`.data`, 2.4 GB) — re-exported from `acestep-v15-turbo` with
+  `scripts/export_encoders.py` (skip part 1 on torch 2.7.1 — the text-encoder
+  re-export crashes; `qwen3_embedding.onnx` is already bit-exact). The int8
+  export shifts enc_h ~2.5% and the DiT amplifies that into ~26% velocity
+  error (audio corr ~0.8 = degraded audio). The kernel prefers fp32 and
+  falls back to int8 when absent.
+- **Per-step DCW** (turbo default): orthonormal Haar double-band correction
+  after every Euler update — matches `pytorch_wavelets` to 7.5e-8.
+- **Peak normalization to −1 dBFS** (0.891) on output, like the real
+  pipeline's `normalize_audio()` — unnormalized VAE output peaks >1.0 and
+  clips on DACs.
+- **Tokenizer**: added/special tokens (`<|endoftext|>`) are split out BEFORE
+  pre-tokenization (HF-exact two-pass). A lyrics string ending in `.` used to
+  fragment the eos token (`.<|` piece) → +5 lyric tokens → wrong enc_h length
+  (119 vs 114) → garbled audio. This was the user-facing garble.
+
 ## Notes for agent authors
 
 - Commands run on the player's UI thread, one at a time, in filename order —

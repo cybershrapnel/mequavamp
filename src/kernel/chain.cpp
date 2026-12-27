@@ -136,9 +136,86 @@ bool writeWavF32(const std::wstring& path, const float* L, const float* R,
     return true;
 }
 
-// Turbo schedule — identical to verify_chain.py / the author's chain_test.py.
+// Turbo schedule — identical to the real SHIFT_TIMESTEPS[3.0] (turbo
+// modeling file) and the author's chain_test.py.
 static const float kSched[8] = {1.0f, 0.9545454545454546f, 0.9f, 0.8333333333333334f,
                                 0.75f, 0.6428571428571429f, 0.5f, 0.3f};
+
+// ---- REAL-pipeline conditioning formats (ground truth: acestep source) ----
+// The community chain_test fed RAW caption/lyrics; the real pipeline
+// (conditioning_text.py + prompt_utils.py + constants.py) formats them:
+//   text  = SFT_GEN_PROMPT(instruction, caption, metas)  — ≤256 tokens
+//   lyrics= "# Languages\n{lang}\n\n# Lyric\n{lyrics}<|endoftext|>" — ≤2048 tokens
+// and the lyric embeddings are an EMBEDDING-TABLE LOOKUP (infer_lyric_
+// embeddings = text_encoder.embed_tokens), not a transformer forward.
+static std::string buildMetas(int durSec) {
+    return "- bpm: N/A\n- timesignature: N/A\n- keyscale: N/A\n- duration: " +
+           std::to_string(durSec) + " seconds\n";
+}
+static std::string buildTextPrompt(const std::string& caption, int durSec) {
+    return "# Instruction\nFill the audio semantic mask based on the given conditions:\n\n"
+           "# Caption\n" + caption + "\n\n# Metas\n" + buildMetas(durSec) + "<|endoftext|>\n";
+}
+static std::string buildLyricsText(const std::string& lyrics, const std::string& lang) {
+    return "# Languages\n" + lang + "\n\n# Lyric\n" + lyrics + "<|endoftext|>";
+}
+
+// ---- embedding-table kit (MQEMB001: magic | u32 vocab | u32 dim | f32 rows) ----
+struct EmbedKit {
+    std::vector<float> data;
+    int vocab = 0;
+    int dim = 0;
+};
+bool loadEmbedKit(const std::wstring& path, EmbedKit* ek, std::wstring* err) {
+    std::vector<char> raw;
+    if (!readWholeFile(path, &raw, err)) return false;
+    if (raw.size() < 16 || memcmp(raw.data(), "MQEMB001", 8) != 0) {
+        if (err) *err = L"embed bin: bad magic " + path;
+        return false;
+    }
+    unsigned vocab, dim;
+    memcpy(&vocab, raw.data() + 8, 4);
+    memcpy(&dim, raw.data() + 12, 4);
+    if (dim == 0 || raw.size() < 16 + (size_t)vocab * dim * 4) {
+        if (err) *err = L"embed bin: truncated/invalid header";
+        return false;
+    }
+    ek->vocab = (int)vocab;
+    ek->dim = (int)dim;
+    ek->data.resize((size_t)vocab * dim);
+    memcpy(ek->data.data(), raw.data() + 16, ek->data.size() * 4);
+    return true;
+}
+
+// ---- DCW: per-step wavelet-domain correction (real pipeline, turbo default) ----
+// dcw_correction.py / dcw_primitives.py: single-level ORTHONORMAL Haar DWT
+// along T per channel of the [B,T,C] latents; "double" mode pushes x_next's
+// bands away from the denoised estimate y = x_before - v*t:
+//   L += (t*0.05)*(L - yL);  H += ((1-t)*0.02)*(H - yH);  x = IDWT(L, H)
+// Analysis/synthesis convention cancels in this symmetric correction, so the
+// plain orthonormal haar pair matches pytorch_wavelets exactly. T=250 is even
+// → no odd-padding path. Final step is the identity (x == denoised there).
+static void dcwApply(std::vector<float>& x, const std::vector<float>& y, float t, int T) {
+    const float invSqrt2 = 0.70710678118654752f;
+    const float sLo = t * 0.05f;
+    const float sHi = (1.0f - t) * 0.02f;
+    const int half = T / 2;
+    std::vector<float> xL(half), xH(half), yL(half), yH(half);
+    for (int c = 0; c < 64; c++) {
+        for (int i = 0; i < half; i++) {
+            const float a = x[(size_t)(2 * i) * 64 + c], b = x[(size_t)(2 * i + 1) * 64 + c];
+            const float ya = y[(size_t)(2 * i) * 64 + c], yb = y[(size_t)(2 * i + 1) * 64 + c];
+            xL[i] = (a + b) * invSqrt2; xH[i] = (a - b) * invSqrt2;
+            yL[i] = (ya + yb) * invSqrt2; yH[i] = (ya - yb) * invSqrt2;
+        }
+        for (int i = 0; i < half; i++) {
+            const float Lp = xL[i] + sLo * (xL[i] - yL[i]);
+            const float Hp = xH[i] + sHi * (xH[i] - yH[i]);
+            x[(size_t)(2 * i) * 64 + c]     = (Lp + Hp) * invSqrt2;
+            x[(size_t)(2 * i + 1) * 64 + c] = (Lp - Hp) * invSqrt2;
+        }
+    }
+}
 
 // Sessions are expensive to load (~13 s for the 9.7 GB of graphs). Cache them
 // for the process lifetime: the first generation pays the load, later ones
@@ -176,7 +253,12 @@ bool loadSessionsLocked(const std::wstring& onnxDir, std::string* oerr) {
         return true;
     };
     if (!loadOne(&sc.qwen, L"\\encoders\\qwen3_embedding.onnx", "qwen3")) return false;
-    if (!loadOne(&sc.cond, L"\\encoders\\condition_encoder_int8.onnx", "condition")) return false;
+    // Condition encoder: fp32 FIRST — the int8 quantization shifts enc_h by
+    // ~2.5%, and the DiT amplifies that into ~26% velocity error at step 0
+    // (trajectory drift → audio corr ~0.8). int8 is the fallback.
+    if (!loadOne(&sc.cond, L"\\encoders\\condition_encoder.onnx", "condition fp32") &&
+        !loadOne(&sc.cond, L"\\encoders\\condition_encoder_int8.onnx", "condition int8"))
+        return false;
     if (!loadOne(&sc.dit, L"\\dit\\fp32\\dit_step.onnx", "dit")) return false;
     if (!loadOne(&sc.vae, L"\\vae\\vae_decoder.onnx", "vae")) return false;
     sc.dir = onnxDir;
@@ -224,19 +306,27 @@ bool preloadSessions(const std::wstring& onnxDir, std::wstring* err) {
 // ---------------------------------------------------------------------------
 bool chainReady(const std::wstring& onnxDir, const std::wstring& silenceBin,
                 std::wstring* why) {
-    const wchar_t* need[] = {
-        (onnxDir + L"\\tokenizer\\tokenizer.json").c_str(),
-        (onnxDir + L"\\encoders\\qwen3_embedding.onnx").c_str(),
-        (onnxDir + L"\\encoders\\condition_encoder_int8.onnx").c_str(),
-        (onnxDir + L"\\dit\\fp32\\dit_step.onnx").c_str(),
-        (onnxDir + L"\\vae\\vae_decoder.onnx").c_str(),
-        silenceBin.c_str(),
+    // NOTE: store the strings — (onnxDir + L"...").c_str() on temporaries
+    // dangles (the old need[] array had UB pointers that happened to work).
+    std::vector<std::wstring> need = {
+        onnxDir + L"\\tokenizer\\tokenizer.json",
+        onnxDir + L"\\encoders\\qwen3_embedding.onnx",
+        onnxDir + L"\\dit\\fp32\\dit_step.onnx",
+        onnxDir + L"\\vae\\vae_decoder.onnx",
+        onnxDir + L"\\verify\\qwen3_embed.bin",
+        silenceBin,
     };
-    for (const wchar_t* p : need)
+    for (const std::wstring& p : need)
         if (!fileExists(p)) {
-            if (why) *why = L"missing " + std::wstring(p);
+            if (why) *why = L"missing " + p;
             return false;
         }
+    // condition encoder: fp32 preferred, int8 fallback
+    if (!fileExists(onnxDir + L"\\encoders\\condition_encoder.onnx") &&
+        !fileExists(onnxDir + L"\\encoders\\condition_encoder_int8.onnx")) {
+        if (why) *why = L"missing condition encoder (fp32 or int8)";
+        return false;
+    }
     return true;
 }
 
@@ -255,16 +345,22 @@ bool runChain(const ChainParams& p, const std::wstring& outWav, std::wstring* er
         if (err) *err = L"tokenizer: " + std::wstring(terr.begin(), terr.end());
         return false;
     }
-    std::vector<long long> pid = tok.encode(p.prompt);
-    std::vector<long long> lid = tok.encode(p.lyrics);
+    // REAL conditioning text (see buildTextPrompt/buildLyricsText above) —
+    // the community chain fed raw strings; the model was trained on these
+    // templates. HF truncation: text max_length=256, lyrics max_length=2048.
+    std::string textPrompt = buildTextPrompt(p.prompt, p.durationSec);
+    std::string lyricsText = buildLyricsText(p.lyrics, p.language);
+    std::vector<long long> pid = tok.encode(textPrompt);
+    std::vector<long long> lid = tok.encode(lyricsText);
+    if (pid.size() > 256) pid.resize(256);
+    if (lid.size() > 2048) lid.resize(2048);
     if (pid.empty() || lid.empty()) {
         if (err) *err = L"tokenizer produced no ids";
         return false;
     }
-    std::vector<int64_t> pids(pid.size()), lids(lid.size());
+    std::vector<int64_t> pids(pid.size());
     for (size_t i = 0; i < pid.size(); i++) pids[i] = pid[i];
-    for (size_t i = 0; i < lid.size(); i++) lids[i] = lid[i];
-    std::vector<int64_t> pmask(pid.size(), 1), lmask(lid.size(), 1);
+    std::vector<int64_t> pmask(pid.size(), 1);
 
     // ---- 2. sessions (cached across runs; RAM-CACHE / FREE-IDLE policy) -----
     SessionCache& sc = sessCache();
@@ -300,16 +396,41 @@ bool runChain(const ChainParams& p, const std::wstring& outWav, std::wstring* er
     std::vector<float> textM(nTok, 1.0f);
 
     prog(8, L"embed lyrics");
-    std::vector<OTensor> emb2;
-    if (!qwen.run({{"input_ids", true, lids.data(), {1, (int64_t)lids.size()}},
-                   {"attention_mask", true, lmask.data(), {1, (int64_t)lmask.size()}}},
-                  {qOut[0]}, &emb2, &oerr)) {
-        if (err) *err = L"qwen3 lyrics: " + std::wstring(oerr.begin(), oerr.end());
-        return false;
+    // REAL pipeline: infer_lyric_embeddings = text_encoder.embed_tokens(ids)
+    // — a pure embedding-table lookup, NOT a transformer forward (the
+    // community chain wrongly ran the full encoder on raw lyrics).
+    std::wstring embedPath = p.embedBin.empty()
+        ? (p.onnxDir + L"\\verify\\qwen3_embed.bin") : p.embedBin;
+    static EmbedKit sEk;
+    static std::wstring sEkPath;
+    if (sEkPath != embedPath || sEk.vocab == 0) {
+        std::wstring eerr;
+        if (!loadEmbedKit(embedPath, &sEk, &eerr)) {
+            if (err) *err = L"embed kit: " + eerr;
+            return false;
+        }
+        sEkPath = embedPath;
     }
-    std::vector<float> lyricH = emb2[0].f32;
-    int64_t lTok = (int64_t)lids.size();
+    std::vector<float> lyricH((size_t)lid.size() * (size_t)sEk.dim);
+    for (size_t i = 0; i < lid.size(); i++) {
+        long long id = lid[i];
+        if (id < 0 || id >= sEk.vocab) {
+            if (err) *err = L"lyric token id out of range";
+            return false;
+        }
+        memcpy(&lyricH[i * (size_t)sEk.dim], &sEk.data[(size_t)id * (size_t)sEk.dim],
+               (size_t)sEk.dim * 4);
+    }
+    int64_t lTok = (int64_t)lid.size();
     std::vector<float> lyricM(lTok, 1.0f);
+
+    // ---- trace hook (debug parity tooling; empty traceDir = zero overhead) ----
+    auto dumpF32 = [&](const std::wstring& name, const float* data, size_t n) {
+        if (p.traceDir.empty() || data == nullptr) return;
+        std::wstring path = p.traceDir + L"\\" + name;
+        FILE* f = _wfopen(path.c_str(), L"wb");
+        if (f) { fwrite(data, 4, n, f); fclose(f); }
+    };
 
     // ---- 4. condition encoder ------------------------------------------------
     prog(10, L"condition");
@@ -337,6 +458,12 @@ bool runChain(const ChainParams& p, const std::wstring& outWav, std::wstring* er
         feed.push_back({"lyric_attention_mask", false, lyricM.data(), {1, lTok}});
     if (has("refer_audio"))
         feed.push_back({"refer_audio", false, refer.data(), {1, referFrames, 64}});
+    if (has("refer_order")) {
+        // the fp32 export declares the timbre order mask (int64 batch index —
+        // 0 for a single batch); the int8 export dropped that input.
+        static const std::vector<long long> orderI64{0};
+        feed.push_back({"refer_order", true, orderI64.data(), {1}});
+    }
     std::vector<std::string> cOut = cond.outputNames();
     if (cOut.empty()) { if (err) *err = L"condition: no outputs"; return false; }
     std::vector<OTensor> condRes;
@@ -349,6 +476,7 @@ bool runChain(const ChainParams& p, const std::wstring& outWav, std::wstring* er
     std::vector<int64_t> encShape = condRes[0].shape;
     if (encShape.size() != 3) { if (err) *err = L"condition: unexpected rank"; return false; }
     int64_t encL = encShape[1];
+    dumpF32(L"trace_ench.bin", encH.data(), encH.size());
 
     // ---- 5. context latents [T,128] = [silence prefix | ones] ------------------
     if (T > sk.frames) { if (err) *err = L"T exceeds silence kit frames"; return false; }
@@ -357,6 +485,7 @@ bool runChain(const ChainParams& p, const std::wstring& outWav, std::wstring* er
         memcpy(&ctx[(size_t)f * 128], &sk.data[(size_t)f * 64], 64 * 4);
         for (int c = 0; c < 64; c++) ctx[(size_t)f * 128 + 64 + c] = 1.0f;
     }
+    dumpF32(L"trace_context.bin", ctx.data(), ctx.size());
 
     // ---- 6. init noise x0 [T,64] ----------------------------------------------
     prog(12, L"init noise");
@@ -374,6 +503,7 @@ bool runChain(const ChainParams& p, const std::wstring& outWav, std::wstring* er
         rng.seed((uint64_t)p.seed * 0x9E3779B97F4A7C15ULL + 0x1234567ULL);
         for (auto& v : x) v = (float)rng.normal();
     }
+    dumpF32(L"trace_x0.bin", x.data(), x.size());
 
     // ---- 7. DiT: 8-step Euler --------------------------------------------------
     std::vector<float> timestep(1);
@@ -381,6 +511,7 @@ bool runChain(const ChainParams& p, const std::wstring& outWav, std::wstring* er
         if (cancelled()) { if (err) *err = L"cancelled"; return false; }
         prog(14 + i * 9, L"diffusion step");
         timestep[0] = kSched[i];
+        dumpF32(L"trace_" + std::to_wstring(i) + L"_xin.bin", x.data(), x.size());
         std::vector<OTensor> vOut;
         std::vector<std::string> dOut = dit.outputNames();
         if (dOut.empty()) { if (err) *err = L"dit: no outputs"; return false; }
@@ -394,9 +525,18 @@ bool runChain(const ChainParams& p, const std::wstring& outWav, std::wstring* er
         }
         const std::vector<float>& v = vOut[0].f32;
         if (v.size() != x.size()) { if (err) *err = L"dit: output size mismatch"; return false; }
+        dumpF32(L"trace_" + std::to_wstring(i) + L"_v.bin", v.data(), v.size());
+        float tCurr = kSched[i];
         float tNext = (i < 7) ? kSched[i + 1] : 0.0f;
-        float dt = kSched[i] - tNext;
+        float dt = tCurr - tNext;  // final step: dt = t → x0 = x - v*t (get_x0_from_noise)
+        std::vector<float> xtBefore(x);  // DCW denoised estimate needs pre-step x
         for (size_t k = 0; k < x.size(); k++) x[k] -= v[k] * dt;
+        // DCW (real turbo pipeline applies it EVERY step; on the final step
+        // x == denoised so the correction is the identity — same math).
+        std::vector<float> denoised(x.size());
+        for (size_t k = 0; k < x.size(); k++) denoised[k] = xtBefore[k] - v[k] * tCurr;
+        dcwApply(x, denoised, tCurr, T);
+        dumpF32(L"trace_" + std::to_wstring(i) + L"_xafter.bin", x.data(), x.size());
     }
 
     // ---- 8. VAE decode -------------------------------------------------------------
@@ -406,6 +546,7 @@ bool runChain(const ChainParams& p, const std::wstring& outWav, std::wstring* er
     for (int f = 0; f < T; f++)
         for (int c = 0; c < 64; c++)
             lat[(size_t)c * T + f] = x[(size_t)f * 64 + c];
+    dumpF32(L"trace_latents.bin", lat.data(), lat.size());
     std::vector<OTensor> aud;
     std::vector<std::string> vOut = vae.outputNames();
     if (vOut.empty()) { if (err) *err = L"vae: no outputs"; return false; }
@@ -414,13 +555,27 @@ bool runChain(const ChainParams& p, const std::wstring& outWav, std::wstring* er
         return false;
     }
     // audio [1,2,N]
-    const std::vector<float>& a = aud[0].f32;
+    std::vector<float> a = aud[0].f32;  // mutable: normalized below
     if (aud[0].shape.size() != 3 || aud[0].shape[1] != 2) {
         if (err) *err = L"vae: unexpected output rank/channels";
         return false;
     }
     size_t N = aud[0].shape[2];
     if (a.size() != 2 * N) { if (err) *err = L"vae: output size mismatch"; return false; }
+
+    // Peak-normalize to -1 dBFS — the real pipeline's normalize_audio()
+    // (acestep/audio_utils.py, target_db=-1.0) applies this before saving.
+    // Unnormalized VAE output peaks ~1.1-1.25 → DAC clipping → distortion
+    // (half of the garbled-audio bug; the other half was conditioning).
+    {
+        float peak = 0.0f;
+        for (float v : a) { float m = std::fabs(v); if (m > peak) peak = m; }
+        if (peak > 1e-6f) {
+            const float gain = 0.8912509381337459f / peak;  // 10^(-1/20)
+            for (float& v : a) v *= gain;
+        }
+    }
+    dumpF32(L"trace_audio.bin", a.data(), a.size());
 
     // ---- 9. WAV ----------------------------------------------------------------------
     prog(97, L"write wav");

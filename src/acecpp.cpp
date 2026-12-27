@@ -133,6 +133,7 @@ struct QJob {
     std::string id;
     std::string caption;   // display text
     std::string lyrics;
+    std::string language = "unknown";  // vocal_language for the lyrics template
     long long seed = 0;
     std::wstring outPath;
 };
@@ -169,6 +170,8 @@ void runQueue() {
         p.silenceBin = silenceBin();
         p.prompt = job.caption;
         p.lyrics = job.lyrics;
+        p.language = job.language;
+        p.durationSec = 10;  // T=250 fixed → the metas string says 10 seconds
         p.seed = job.seed;
         p.T = 250;  // 10 s @ 25 Hz — graphs are statically shaped (v1)
         p.cancel = &g_cancel;
@@ -292,11 +295,14 @@ bool queueGenerate(const mj::Ptr& params, const std::wstring& outPath, std::stri
         size_t d = idW.find_last_of(L'.');
         if (d != std::wstring::npos) idW = idW.substr(0, d);
     }
+    std::string language = params ? params->getS("vocal_language", "unknown") : "unknown";
+    if (language.empty()) language = "unknown";
     QJob j;
     j.id = w2aL(idW.c_str());
     j.caption = caption.empty() ? j.id : caption;
     if (j.caption.size() > 60) j.caption = j.caption.substr(0, 57) + "...";
     j.lyrics = lyrics;
+    j.language = language;
     j.seed = seed;
     j.outPath = outPath;
     {
