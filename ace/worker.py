@@ -86,8 +86,13 @@ def main():
     def status(**kw):
         vm = 0
         try:  # torch may not be imported yet on the first heartbeats
-            if "torch" in globals() and torch.cuda.is_available():
-                vm = int(torch.cuda.memory_reserved(0) / 1e6)
+            try:
+                # torch is a main() local (closure) — the old globals() check
+                # never fired, so vram_mb was always 0
+                if torch.cuda.is_available():
+                    vm = int(torch.cuda.memory_reserved(0) / 1e6)
+            except Exception:
+                pass
         except Exception:
             vm = 0
         st = {"state": "idle", "ts": time.time(), "pct": 0, "desc": "", "msg": "",
@@ -142,6 +147,7 @@ def main():
         cfg = (dit_name, bool(offload), bool(dit_offload), quant)
         if loaded["dit"] == dit_name and loaded["dit_cfg"] == cfg:
             return
+        ensure_handlers()
         status(state="loading",
                desc=f"loading DiT {dit_name} (offload={offload}, dit_offload={dit_offload}, quant={quant})")
         msg, ok = handler.initialize_service(
@@ -158,6 +164,7 @@ def main():
         cfg = (lm_name, bool(lm_offload))
         if loaded["lm"] == lm_name and loaded["lm_cfg"] == cfg:
             return
+        ensure_handlers()
         status(state="loading", desc=f"loading LM {lm_name} (offload={lm_offload})")
         msg, ok = llm.initialize(
             checkpoint_dir=args.checkpoints, lm_model_path=lm_name,
@@ -166,6 +173,42 @@ def main():
             raise RuntimeError(f"LM init failed ({lm_name}): {msg}")
         loaded["lm"] = lm_name
         loaded["lm_cfg"] = cfg
+
+    # --- idle policy (the player writes ace\idle_policy.json) --------------
+    policy_path = jobs_dir / "idle_policy.json"
+
+    def read_policy():
+        try:
+            return json.loads(policy_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+
+    def ensure_handlers():
+        nonlocal handler, llm
+        if handler is None:
+            handler = AceStepHandler()
+            llm = LLMHandler()
+
+    def release_models():
+        """FREE-ON-IDLE: drop the handlers and reclaim VRAM/RAM. The next job
+        re-initializes (page-cache-warm when RAM CACHE is on). Note: the name
+        `gc` is shadowed by the gpu config above, hence the local import."""
+        nonlocal handler, llm
+        handler = None
+        llm = None
+        loaded["dit"] = None
+        loaded["dit_cfg"] = None
+        loaded["lm"] = None
+        loaded["lm_cfg"] = None
+        import gc as _gc
+        _gc.collect()
+        try:
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+        status(state="idle", desc="models freed from VRAM (idle policy)")
 
     P_FIELDS = {f.name for f in dataclasses.fields(GenerationParams)}
     C_FIELDS = {f.name for f in dataclasses.fields(GenerationConfig)}
@@ -269,6 +312,11 @@ def main():
                f"offload={auto_offload}, dit_offload={auto_dit_offload}, quant={auto_quant})")
     while True:
         try:
+            pol = read_policy()
+            if pol.get("hold"):
+                status(state="idle", desc="queue held by orchestrator")
+                time.sleep(0.5)
+                continue
             queue = sorted(incoming.glob("*.json"))
             if queue:
                 jp = queue[0]
@@ -283,7 +331,10 @@ def main():
                     continue
                 process_job(job, jp)
             else:
-                status()  # heartbeat
+                if pol.get("free_idle") and (loaded["dit"] or loaded["lm"]):
+                    release_models()
+                else:
+                    status()  # heartbeat
         except Exception:
             status(state="error", msg=traceback.format_exc(limit=3).splitlines()[-1][:300])
             time.sleep(2)

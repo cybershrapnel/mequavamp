@@ -232,6 +232,51 @@ single-page deck plus JSON APIs. Toggle from the player menu
 - Every API call runs through the same agent file protocol above, so the web
   deck and external agents are interchangeable clients.
 
+## Orchestrator — cross-app GPU/queue coordination
+
+MEQUAVAMP shares its generation queue + model-memory state so video (ComfyUI),
+text (LLM) and audio (ACE-Step) jobs can coexist on one GPU. Toggle: the
+Studio's **ORCH** checkbox (ini `AceOrch`, default on). While on, the player
+publishes:
+
+- **`ace\orchestrator.json`** — refreshed ~1.6 s, read-only snapshot:
+  `{ts, engine, hold, depth, queue:[{id,state,pct,caption}], resident,
+  vram_mb, ram_cache, free_idle, done:[ids]}`
+  - `depth` = queue length (queued + running); `0` = idle.
+  - `state` per job: `queued` | `generating` (with live `pct`).
+  - `resident` = internal-engine model sessions loaded now; for the Python
+    worker watch `vram_mb` instead.
+- **HTTP** — `GET /api/orch` returns the same JSON (web server on + AceOrch).
+  `POST /api/orch` with `{"cmd":"free_vram"|"hold"|"release"}`:
+  - `free_vram` — release ALL model memory now; refuses while generating
+    (`{"ok":false,"why":"internal queue busy"}`) — retry when idle.
+  - `hold` / `release` — pause / resume queue processing (jobs stay queued).
+- **Agent command** `orch` — same surface without the web server:
+  `{"cmd":"orch"}` → `{ok, state, hold, engine}`;
+  `{"cmd":"orch","action":"free_vram"|"hold"|"release"}` → `{ok, freed?, why?}`.
+
+Memory-policy checkboxes (Studio / ini):
+
+- **RAM CACHE** (`AceRamCache`) — keep/warm the models in system RAM. Internal
+  engine: ORT sessions stay resident (~10 GB RAM; warm reload ~0 s vs ~13 s
+  cold). Python worker: OS page cache warmed so re-init reads from RAM.
+- **FREE IDLE** (`AceFreeIdle`) — when the queue drains, release model memory
+  (internal: sessions freed; Python: worker frees VRAM). GPU then belongs to
+  the other apps; the next generation reloads (instant with RAM CACHE on).
+- **`ace\idle_policy.json`** — what the Python worker reads each loop:
+  `{ram_cache, free_idle, orch, hold, ts}`.
+
+Coordination patterns (working reference: `tools/orchestrator_example.py`):
+
+1. Video/LLM app wants the GPU → `free_vram` (or just wait — FREE IDLE
+   releases naturally when the audio queue drains).
+2. Block on `depth==0 && !resident` (`waitidle --free`) before the heavy job.
+3. Run it; MEQUAVAMP keeps accepting jobs — they queue and run after.
+4. `release` to unpause; MEQUAVAMP reloads from the RAM cache when configured.
+
+Note: agent/web `gen` respects the Studio's engine mode (PY worker or the
+internal C++ kernel) — external apps do not need to care which runs.
+
 ## Notes for agent authors
 
 - Commands run on the player's UI thread, one at a time, in filename order —

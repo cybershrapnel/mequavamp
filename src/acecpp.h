@@ -12,6 +12,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <string>
+#include <vector>
 #include "json.h"
 
 namespace acecpp {
@@ -38,5 +39,27 @@ void cancel();
 
 // Backend description for the UI ("onnxruntime-cpu", "none", ...).
 std::string backend();
+
+// ---- queue (the internal engine processes jobs sequentially) ----
+struct JobInfo {
+    std::string id;
+    std::string caption;   // display text (truncated caption / id)
+    std::string state;     // queued | generating
+    int pct = 0;
+    long long seed = 0;
+};
+std::vector<JobInfo> queueSnapshot();  // queued + the running job (live pct)
+bool queueBusy();                      // a job thread is running
+int  queueDepth();
+
+// ---- model memory policy (the kernel's resident sessions ARE its memory
+// footprint: ~10 GB of host RAM on the CPU backend) ----
+bool sessionsResident();   // graphs loaded right now?
+void preloadAsync();       // RAM-CACHE: warm the sessions on a background thread
+bool releaseNow();         // FREE: drop sessions — only when the queue is empty
+
+// ---- orchestrator hooks (other apps coordinate GPU usage through these) ----
+void setHold(bool hold);   // pause/resume queue processing
+bool held();
 
 }  // namespace acecpp

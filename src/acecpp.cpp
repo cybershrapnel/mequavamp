@@ -3,6 +3,11 @@
 // Python reference) IN-PROCESS. Speaks the exact same file protocol as the
 // Python worker (status.json heartbeat, done/failed job results under
 // %APPDATA%\Mequavamp\ace) so Studio, takes and the agent need no changes.
+//
+// Queue: jobs are processed sequentially by one worker thread; queueGenerate
+// enqueues and returns immediately. Model-memory policy (ini [Main]):
+//   AceRamCache=1  keep/warm the sessions (~10 GB host RAM) for fast reloads
+//   AceFreeIdle=1  release the sessions when the queue drains (FREE-on-idle)
 // v1 scope: fast tier (turbo 2B DiT, fp32 export), fixed 10 s (T=250 — the
 // exported graphs are statically shaped; longer durations stay on the PY
 // worker), DiT-only chain (LM glue = phase B).
@@ -40,10 +45,21 @@ std::wstring a2wL(const char* s) {
 }
 
 std::wstring iniDir() {
+    // Full ini FILE path (GetPrivateProfileStringW needs a file, not a dir —
+    // passing the directory made every policy read silently return the
+    // default, which broke FREE-on-idle).
     std::wstring j = ace::jobsDir();  // %APPDATA%\Mequavamp\ace
     size_t p = j.find_last_of(L"\\");
-    return (p == std::wstring::npos) ? j : j.substr(0, p);
+    std::wstring dir = (p == std::wstring::npos) ? j : j.substr(0, p);
+    return dir + L"\\mequavamp.ini";
 }
+
+int iniInt(const wchar_t* key, int def) {
+    wchar_t b[16] = L"";
+    GetPrivateProfileStringW(L"Main", key, L"", b, 16, iniDir().c_str());
+    return b[0] ? _wtoi(b) : def;
+}
+bool policyFreeIdle() { return iniInt(L"AceFreeIdle", 0) != 0; }
 
 // ONNX export root: ini [Main] AceOnnx, else J:\AceStep\onnx-community,
 // else <models parent>\onnx-community (J:\AceStep\models -> J:\AceStep\...).
@@ -90,9 +106,9 @@ void writeFileAtom(const std::wstring& path, const std::string& text) {
 }
 
 // ---------------------------------------------------------------- job state
-std::atomic<bool> g_busy{false};
 std::atomic<bool> g_cancel{false};
 std::atomic<int> g_pct{0};
+std::atomic<bool> g_hold{false};        // orchestrator: pause queue processing
 std::mutex g_mtx;
 std::string g_state = "idle";
 std::string g_desc;
@@ -112,41 +128,99 @@ void setStatus(const std::string& state, int pct, const std::wstring& desc,
     writeFileAtom(ace::jobsDir() + L"\\status.json", j);
 }
 
-// ------------------------------------------------------------- job thread
-void jobThread(std::string caption, std::string lyrics, long long seed,
-               std::wstring outPath, std::string id) {
-    ULONGLONG wall0 = GetTickCount64();
-    setStatus("loading", 0, L"loading models (first run ~13 s)");
-    kernel::ChainParams p;
-    p.onnxDir = onnxDir();
-    p.silenceBin = silenceBin();
-    p.prompt = caption;
-    p.lyrics = lyrics;
-    p.seed = seed;
-    p.T = 250;  // 10 s @ 25 Hz — graphs are statically shaped (v1)
-    p.cancel = &g_cancel;
-    p.progress = [&](int pct, const std::wstring& stage) {
-        setStatus("generating", pct, stage);
-    };
+// ---- the queue -------------------------------------------------------------
+struct QJob {
+    std::string id;
+    std::string caption;   // display text
+    std::string lyrics;
+    long long seed = 0;
+    std::wstring outPath;
+};
+std::vector<QJob> g_q;
+std::mutex g_qmtx;
+bool g_threadRunning = false;   // guarded by g_qmtx
+// The RUNNING job is tracked separately: runQueue pops it from g_q at start,
+// so queueSnapshot() (which reads g_q) would otherwise hide the runner and
+// mislabel the first QUEUED job as "generating".
+struct CurJob { bool has = false; QJob job; };
+CurJob g_cur;                   // guarded by g_qmtx
+
+void setStatusWide(int pct, const std::wstring& desc) {
+    setStatus("generating", pct, desc);
+}
+
+void runQueue() {
     std::wstring err;
-    bool ok = kernel::runChain(p, outPath, &err);
-    double secs = (double)(GetTickCount64() - wall0) / 1000.0;
-    char secsB[32];
-    snprintf(secsB, sizeof(secsB), "%.1f", secs);
-    if (ok) {
-        std::string done = "{\"id\":\"" + jsonEsc(id) + "\",\"ok\":true,\"files\":[\"" +
-            jsonEsc(w2aL(outPath)) + "\"],\"seeds\":[" + std::to_string(seed) + "],\"bpm\":null,"
-            "\"duration\":10.0,\"keyscale\":null,\"tier\":\"fast-cpp\",\"dit\":\"onnx-dit-fp32\","
-            "\"lm\":null,\"secs\":" + secsB + "}";
-        writeFileAtom(ace::jobsDir() + L"\\done\\" + a2wL(id.c_str()) + L".json", done);
-        setStatus("idle", 0, L"ready");
-    } else {
-        std::string failed = "{\"id\":\"" + jsonEsc(id) + "\",\"ok\":false,\"error\":\"" +
-            jsonEsc(w2aL(err)) + "\"}";
-        writeFileAtom(ace::jobsDir() + L"\\failed\\" + a2wL(id.c_str()) + L".json", failed);
-        setStatus("error", 0, err);
+    while (true) {
+        if (g_hold.load()) { Sleep(250); continue; }  // orchestrator hold
+        QJob job;
+        {
+            std::lock_guard<std::mutex> lk(g_qmtx);
+            if (g_q.empty()) break;
+            job = g_q.front();
+            g_q.erase(g_q.begin());
+            g_cur = { true, job };
+        }
+        g_cancel = false;
+        ULONGLONG wall0 = GetTickCount64();
+        setStatusWide(5, L"job " + a2wL(job.id.c_str()) + L": " + a2wL(job.caption.c_str()));
+        kernel::ChainParams p;
+        p.onnxDir = onnxDir();
+        p.silenceBin = silenceBin();
+        p.prompt = job.caption;
+        p.lyrics = job.lyrics;
+        p.seed = job.seed;
+        p.T = 250;  // 10 s @ 25 Hz — graphs are statically shaped (v1)
+        p.cancel = &g_cancel;
+        p.progress = [&](int pct, const std::wstring& stage) {
+            setStatusWide(pct, stage);
+        };
+        std::wstring rerr;
+        bool ok = kernel::runChain(p, job.outPath, &rerr);
+        if (g_cancel.load()) rerr = L"cancelled";
+        char secsB[32];
+        snprintf(secsB, sizeof(secsB), "%.1f", (double)(GetTickCount64() - wall0) / 1000.0);
+        if (ok) {
+            std::string done = "{\"id\":\"" + jsonEsc(job.id) + "\",\"ok\":true,\"files\":[\"" +
+                jsonEsc(w2aL(job.outPath)) + "\"],\"seeds\":[" + std::to_string(job.seed) + "],\"bpm\":null,"
+                "\"duration\":10.0,\"keyscale\":null,\"tier\":\"fast-cpp\",\"dit\":\"onnx-dit-fp32\","
+                "\"lm\":null,\"secs\":" + secsB + "}";
+            writeFileAtom(ace::jobsDir() + L"\\done\\" + a2wL(job.id.c_str()) + L".json", done);
+        } else {
+            std::string failed = "{\"id\":\"" + jsonEsc(job.id) + "\",\"ok\":false,\"error\":\"" +
+                jsonEsc(w2aL(rerr)) + "\"}";
+            writeFileAtom(ace::jobsDir() + L"\\failed\\" + a2wL(job.id.c_str()) + L".json", failed);
+            setStatus("error", 0, rerr);
+        }
+        {
+            std::lock_guard<std::mutex> lk(g_qmtx);
+            g_cur = { false, QJob() };
+        }
     }
-    g_busy = false;
+    // queue drained — apply the idle memory policy
+    if (policyFreeIdle()) {
+        if (kernel::sessionsLoaded()) {
+            kernel::releaseSessions();
+            setStatus("idle", 0, L"sessions freed (free-on-idle)");
+        } else {
+            setStatus("idle", 0, L"ready");
+        }
+    } else {
+        setStatus("idle", 0, kernel::sessionsLoaded() ? L"ready (models cached in RAM)" : L"ready");
+    }
+    std::lock_guard<std::mutex> lk(g_qmtx);
+    g_threadRunning = false;
+    if (!g_q.empty() && !g_hold.load()) {
+        g_threadRunning = true;
+        std::thread(runQueue).detach();  // handoff: something arrived mid-drain
+    }
+}
+
+void ensureThreadLocked() {  // caller holds g_qmtx
+    if (!g_threadRunning && !g_q.empty() && !g_hold.load()) {
+        g_threadRunning = true;
+        std::thread(runQueue).detach();
+    }
 }
 
 // availability cache: chainReady is ~6 file stats (J:) — never per-frame.
@@ -187,11 +261,6 @@ bool queueGenerate(const mj::Ptr& params, const std::wstring& outPath, std::stri
                         ") — SETUP > download onnx-internal-engine";
         return false;
     }
-    bool expected = false;
-    if (!g_busy.compare_exchange_strong(expected, true)) {
-        if (err) *err = "internal engine busy";
-        return false;
-    }
     std::string caption = params ? params->getS("caption") : std::string();
     std::string lyrics = params ? params->getS("lyrics") : std::string();
     bool instr = params ? params->getB("instrumental", false) : false;
@@ -207,12 +276,96 @@ bool queueGenerate(const mj::Ptr& params, const std::wstring& outPath, std::stri
         size_t d = idW.find_last_of(L'.');
         if (d != std::wstring::npos) idW = idW.substr(0, d);
     }
-    g_cancel = false;
-    std::string id = w2aL(idW);
-    std::thread(jobThread, caption, lyrics, seed, outPath, id).detach();
+    QJob j;
+    j.id = w2aL(idW.c_str());
+    j.caption = caption.empty() ? j.id : caption;
+    if (j.caption.size() > 60) j.caption = j.caption.substr(0, 57) + "...";
+    j.lyrics = lyrics;
+    j.seed = seed;
+    j.outPath = outPath;
+    {
+        std::lock_guard<std::mutex> lk(g_qmtx);
+        g_q.push_back(j);
+        ensureThreadLocked();
+    }
     return true;
 }
 
 void cancel() { g_cancel = true; }
+
+std::vector<JobInfo> queueSnapshot() {
+    std::vector<JobInfo> out;
+    if (!kKernelBuilt) return out;
+    std::lock_guard<std::mutex> lk(g_qmtx);
+    if (g_cur.has) {  // the running job first, with its live progress
+        JobInfo ji;
+        ji.id = g_cur.job.id;
+        ji.caption = g_cur.job.caption;
+        ji.seed = g_cur.job.seed;
+        ji.state = "generating";
+        ji.pct = g_pct.load();
+        out.push_back(std::move(ji));
+    }
+    for (size_t i = 0; i < g_q.size(); i++) {
+        JobInfo ji;
+        ji.id = g_q[i].id;
+        ji.caption = g_q[i].caption;
+        ji.seed = g_q[i].seed;
+        ji.state = "queued";
+        ji.pct = 0;
+        out.push_back(std::move(ji));
+    }
+    return out;
+}
+
+bool queueBusy() {
+    std::lock_guard<std::mutex> lk(g_qmtx);
+    return g_threadRunning || !g_q.empty() || g_cur.has;
+}
+
+int queueDepth() {
+    std::lock_guard<std::mutex> lk(g_qmtx);
+    return (int)g_q.size() + (g_cur.has ? 1 : 0);
+}
+
+bool sessionsResident() { return kKernelBuilt && kernel::sessionsLoaded(); }
+
+void preloadAsync() {
+    if (!kKernelBuilt || kernel::sessionsLoaded()) return;
+    if (queueBusy()) return;  // never race a running job for the session cache
+    std::wstring dir = onnxDir();
+    std::thread([dir]() {
+        std::wstring err;
+        // Status writes are suppressed while a job owns the engine — a
+        // preload that outlives its idle guard must not clobber live state.
+        if (!queueBusy()) setStatus("loading", 0, L"preloading models (RAM cache)");
+        bool ok = kernel::preloadSessions(dir, &err);
+        if (!queueBusy()) {
+            if (ok) setStatus("idle", 0, L"ready (models cached in RAM)");
+            else setStatus("error", 0, err);
+        }
+    }).detach();
+}
+
+bool releaseNow() {
+    if (!kKernelBuilt) return false;
+    if (queueBusy()) return false;  // never yank sessions under a running job
+    if (!kernel::sessionsLoaded()) return true;
+    kernel::releaseSessions();
+    setStatus("idle", 0, L"sessions freed");
+    return true;
+}
+
+void setHold(bool hold) {
+    g_hold = hold;
+    if (!hold) {
+        // Resume: jobs queued while held never got a runner thread
+        // (ensureThreadLocked refuses to spawn under hold) — waking the
+        // queue on release is what actually starts them.
+        std::lock_guard<std::mutex> lk(g_qmtx);
+        ensureThreadLocked();
+    }
+}
+bool held() { return g_hold.load(); }
 
 }  // namespace acecpp

@@ -30,4 +30,15 @@ bool chainReady(const std::wstring& onnxDir, const std::wstring& silenceBin,
 
 bool runChain(const ChainParams& p, const std::wstring& outWavF32, std::wstring* err);
 
+// Session memory policy (the kernel's "VRAM" is its ~10 GB of resident
+// session weights — CPU EP holds them in host RAM):
+//   sessionsLoaded()  — are the graphs resident right now?
+//   releaseSessions() — free them (call when the queue is empty and the
+//                       FREE-ON-IDLE policy is on; next gen cold-loads).
+//   preloadSessions() — load them now (background thread; RAM-CACHE policy
+//                       warms them at studio open so gen #1 is fast too).
+bool sessionsLoaded();
+void releaseSessions();
+bool preloadSessions(const std::wstring& onnxDir, std::wstring* err);
+
 }  // namespace kernel

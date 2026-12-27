@@ -24,6 +24,7 @@
 #include <sstream>
 #include <algorithm>
 #include <climits>
+#include <ctime>
 #include <cstring>
 #include <wchar.h>
 
@@ -166,7 +167,7 @@ static int btnBarH() { return LIST_BTN_H * g_uiScale; }
 enum { AH_NONE = 0, AH_TF, AH_TQ, AH_THINK, AH_INSTR, AH_DUR, AH_OFF, AH_GEN,
        AH_FOLDER, AH_ROW0, AH_ADD0 = AH_ROW0 + 6, AH_PLAY0 = AH_ROW0 + 12,
        AH_ENGPY = AH_PLAY0 + 6, AH_ENGCPP, AH_SETUP, AH_WFOLDER, AH_WFAST, AH_WQUAL, AH_WCANCEL,
-       AH_XCLOSE };
+       AH_XCLOSE, AH_RAMCACHE, AH_FREEIDLE, AH_ORCH };
 static int g_aceTier = 0;          // 0 = fast (2B turbo), 1 = quality (4B XL turbo)
 static bool g_aceThink = true;     // use the 5Hz LM (richer results, slower)
 static bool g_aceInstr = false;    // instrumental (no vocals)
@@ -188,6 +189,21 @@ static std::vector<std::wstring> g_aceMissingNames;  // cached by the poller —
 static std::wstring g_aceModelsDir;                  // cached by the poller
 static int g_aceEngine = 0;         // 0 = python worker, 1 = internal C++ engine
 static bool g_aceWizForced = false; // user opened the setup overlay manually
+static int g_aceRamCache = 0;       // keep/warm engine models in system RAM
+static int g_aceFreeIdle = 0;       // release model memory when the queue drains
+static int g_aceOrch = 1;           // orchestrator: publish queue + memory state
+
+// One row of the merged JOBS view: engine queue + running + done takes.
+struct AceJobRow {
+    std::string id;
+    std::string text;      // display line (caption / desc / take name+meta)
+    std::string state;     // queued | generating | done | error
+    int pct = 0;
+    std::wstring file;     // done rows only
+    double duration = 0;
+    bool playable = false;
+};
+static std::vector<AceJobRow> g_aceJobs;
 static bool g_aceMissing = false;   // fast set incomplete (refreshed by the timer)
 
 // --- model download state (wizard thread -> UI via snapshot) ---
@@ -256,6 +272,7 @@ struct AcePollState {
     bool missing = false;
     std::vector<std::wstring> missingNames;
     std::wstring modelsDir;
+    std::vector<AceJobRow> jobs;   // merged queue + running + done view
 };
 static AcePollState g_aps;
 static void acePollLock() {
@@ -283,6 +300,123 @@ static DWORD WINAPI acePollFn(LPVOID pv) {
                     ns.missing = true;
                     ns.missingNames.push_back(c.name);
                 }
+        }
+        // ---- merged job view: engine queue + running + done ----
+        {
+            ns.jobs.clear();
+            if (g_aceEngine == 1) {
+                for (const auto& j : acecpp::queueSnapshot()) {
+                    AceJobRow r;
+                    r.id = j.id;
+                    r.text = j.caption;
+                    r.state = j.state;
+                    r.pct = j.pct;
+                    ns.jobs.push_back(r);
+                }
+            } else {
+                // PY queue: the incoming job files ARE the queue
+                WIN32_FIND_DATAW fd;
+                HANDLE hf = FindFirstFileW((ace::jobsDir() + L"\\incoming\\*.json").c_str(), &fd);
+                if (hf != INVALID_HANDLE_VALUE) {
+                    do {
+                        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                        std::string txt;
+                        if (!readTextFileW(ace::jobsDir() + L"\\incoming\\" + fd.cFileName, txt))
+                            continue;
+                        mj::Ptr v;
+                        std::string perr;
+                        if (!mj::parse(txt, v, perr) || !v || !v->isObj()) continue;
+                        AceJobRow r;
+                        std::wstring nm = fd.cFileName;
+                        size_t dot = nm.find(L'.');
+                        if (dot != std::wstring::npos) nm = nm.substr(0, dot);
+                        r.id = wtou8(nm.c_str());
+                        std::string cap = v->getS("caption");
+                        if (cap.size() > 60) cap = cap.substr(0, 57) + "...";
+                        r.text = cap.empty() ? r.id : cap;
+                        r.state = "queued";
+                        ns.jobs.push_back(r);
+                    } while (FindNextFileW(hf, &fd));
+                    FindClose(hf);
+                }
+                // PY running: the status heartbeat
+                if (ns.st.fileOk && (ns.st.state == "generating" || ns.st.state == "loading" ||
+                                     ns.st.state == "boot")) {
+                    AceJobRow r;
+                    r.text = ns.st.desc.empty() ? ns.st.state : ns.st.desc;
+                    r.state = "generating";
+                    r.pct = ns.st.pct;
+                    ns.jobs.insert(ns.jobs.begin(), r);
+                }
+            }
+            for (const auto& t : ns.takes) {
+                AceJobRow r;
+                r.id = t.id;
+                std::wstring line = baseNameNoExt(u8tow(t.file.c_str()));
+                if (t.duration > 0) line += L"  \u00b7  " + fmtTime(t.duration);
+                if (t.bpm > 0) { wchar_t b[16]; swprintf(b, 16, L" \u00b7 %dbpm", t.bpm); line += b; }
+                r.text = wtou8(line.c_str());
+                r.state = "done";
+                r.file = u8tow(t.file.c_str());
+                r.duration = t.duration;
+                r.playable = true;
+                ns.jobs.push_back(r);
+            }
+            // cap: queue/running first (max 4), then done takes to fill 6 rows
+            std::vector<AceJobRow> q, d;
+            for (const auto& r : ns.jobs) (r.state == "done" ? d : q).push_back(r);
+            if (q.size() > 4) q.resize(4);
+            ns.jobs.clear();
+            for (const auto& r : q) ns.jobs.push_back(r);
+            for (size_t i = 0; i < d.size() && ns.jobs.size() < 6; i++) ns.jobs.push_back(d[i]);
+        }
+        // ---- orchestrator state file (other apps coordinate GPU here) ----
+        if (g_aceOrch && (n & 3) == 0) {
+            auto orchEsc = [](const std::string& in) {
+                std::string o;
+                for (char c : in) {
+                    if (c == '"' || c == '\\') { o += '\\'; o += c; }
+                    else if ((unsigned char)c < 0x20) o += ' ';
+                    else o += c;
+                }
+                return o;
+            };
+            std::string q;
+            int depth = 0;
+            for (const auto& r : ns.jobs) {
+                if (r.state == "done") continue;
+                depth++;
+                if (!q.empty()) q += ",";
+                q += "{\"id\":\"" + orchEsc(r.id) + "\",\"state\":\"" + r.state +
+                     "\",\"pct\":" + std::to_string(r.pct) + ",\"caption\":\"" +
+                     orchEsc(r.text) + "\"}";
+            }
+            std::string doneIds;
+            int dc = 0;
+            for (const auto& t : ns.takes) {
+                if (dc++ >= 8) break;
+                if (!doneIds.empty()) doneIds += ",";
+                doneIds += "\"" + orchEsc(t.id) + "\"";
+            }
+            std::string j = "{\"ts\":" + std::to_string((long long)time(nullptr)) +
+                ",\"engine\":\"" + (g_aceEngine == 1 ? "internal" : "python") + "\"" +
+                ",\"hold\":" + (ace::hold() ? "true" : "false") +
+                ",\"depth\":" + std::to_string(depth) +
+                ",\"queue\":[" + q + "]" +
+                ",\"resident\":" + (acecpp::sessionsResident() ? "true" : "false") +
+                ",\"vram_mb\":" + std::to_string(ns.st.vramMb) +
+                ",\"ram_cache\":" + (g_aceRamCache ? "true" : "false") +
+                ",\"free_idle\":" + (g_aceFreeIdle ? "true" : "false") +
+                ",\"done\":[" + doneIds + "]}";
+            std::wstring opath = ace::jobsDir() + L"\\orchestrator.json";
+            std::wstring otmp = opath + L".tmp";
+            FILE* of = _wfopen(otmp.c_str(), L"wb");
+            if (of) {
+                fwrite(j.data(), 1, j.size(), of);
+                fclose(of);
+                _wremove(opath.c_str());
+                _wrename(otmp.c_str(), opath.c_str());
+            }
         }
         acePollLock(); g_aps = ns; acePollUnlock();
         HWND ha = g.hAce;
@@ -1081,6 +1215,10 @@ static void saveSettings() {
     iniSet(L"AceOffload", g_aceOffIdx);
     iniSet(L"AceDur", g_aceDurIdx);
     iniSet(L"AceEngine", g_aceEngine);
+    iniSet(L"AceRamCache", g_aceRamCache);
+    iniSet(L"AceFreeIdle", g_aceFreeIdle);
+    iniSet(L"AceOrch", g_aceOrch);
+    ace::writeIdlePolicy();
     if (g.hAce && IsWindow(g.hAce)) {
         RECT r; GetWindowRect(g.hAce, &r);
         g.aceX = r.left; g.aceY = r.top;
@@ -1186,6 +1324,10 @@ static void loadSettings() {
     g_aceDurIdx = iniGet(L"AceDur", 0);
     g_aceEngine = iniGet(L"AceEngine", 0);
     if (g_aceEngine != 1) g_aceEngine = 0;
+    g_aceRamCache = iniGet(L"AceRamCache", 0);
+    g_aceFreeIdle = iniGet(L"AceFreeIdle", 0);
+    g_aceOrch = iniGet(L"AceOrch", 1);
+    ace::writeIdlePolicy();
     if (g_aceTier < 0) g_aceTier = 0;
     if (g_aceTier > 1) g_aceTier = 1;
     if (g_aceOffIdx < 0 || g_aceOffIdx > 2) g_aceOffIdx = 0;
@@ -4106,6 +4248,24 @@ static mj::Ptr cmdGen(const mj::Ptr& cmd) {
     if (cmd->find("seed"))         job->set("seed", mj::number(cmd->getN("seed", -1)));
     if (cmd->find("guidance"))     job->set("guidance_scale", mj::number(cmd->getN("guidance")));
     if (cmd->find("shift"))        job->set("shift", mj::number(cmd->getN("shift")));
+    if (g_aceEngine == 1) {
+        // internal C++ engine: same routing as the Studio's GENERATE button,
+        // so external apps (orchestrator, web, agent) get the selected engine
+        if (!acecpp::available()) return errR("internal engine unavailable (kernel or ONNX files missing)");
+        SYSTEMTIME st;
+        GetLocalTime(&st);
+        wchar_t idb[64];
+        swprintf(idb, 64, L"cpp%02d%02d%02d-%lu", st.wHour, st.wMinute, st.wSecond,
+                 (unsigned long)GetTickCount());
+        std::wstring outPath = ace::dirOut() + L"\\" + idb + L".wav";
+        std::string cerr;
+        if (!acecpp::queueGenerate(job, outPath, &cerr)) return errR("internal: " + cerr);
+        auto r = okR();
+        r->set("id", mj::string(wtou8(idb)));
+        r->set("engine", mj::string("internal"));
+        r->set("state", mj::string("queued"));
+        return r;
+    }
     std::string err;
     if (!ace::startWorker(&err)) return errR("ace worker: " + err);
     std::string id = ace::queueJob(job);
@@ -4225,6 +4385,29 @@ static mj::Ptr cmdWaveviz(const mj::Ptr& cmd) {
     }
     auto r = okR();
     r->set("waveVisible", mj::boolean(g.waveVisible));
+    return r;
+}
+
+// ---- orchestrator: queue/memory state + coordination commands ----
+static mj::Ptr cmdOrch(const mj::Ptr& cmd) {
+    std::string action = cmd->getS("action");
+    auto r = okR();
+    if (action == "free_vram") {
+        std::string why;
+        bool ok = ace::freeVramNow(&why);
+        r->set("freed", mj::boolean(ok));
+        if (!ok) r->set("why", mj::string(why));
+        return r;
+    }
+    if (action == "hold")  { ace::setHold(true);  r->set("hold", mj::boolean(true));  return r; }
+    if (action == "release") { ace::setHold(false); r->set("hold", mj::boolean(false)); return r; }
+    std::string data;
+    if (readTextFileW(ace::jobsDir() + L"\\orchestrator.json", data))
+        r->set("state", mj::string(data));
+    else
+        r->set("state", mj::string(""));
+    r->set("hold", mj::boolean(ace::hold()));
+    r->set("engine", mj::string(g_aceEngine == 1 ? "internal" : "python"));
     return r;
 }
 
@@ -4380,6 +4563,7 @@ static mj::Ptr agentExec(const mj::Ptr& cmd) {
     if (c == "aimode")    return cmdAimode(cmd);
     if (c == "acesetup")  return cmdAcesetup(cmd);
     if (c == "dropviz")   return cmdDropviz(cmd);
+    if (c == "orch")      return cmdOrch(cmd);
     if (c == "waveviz")   return cmdWaveviz(cmd);
     if (c == "remove" || c == "rm" || c == "del" || c == "delete") return cmdRemove(cmd);
     if (c == "sort")   return cmdSort(cmd);
@@ -4438,8 +4622,8 @@ static void agentPoll() {
 // ACE studio: generate music with ACE-Step (worker bridge in ace.cpp)
 // ---------------------------------------------------------------------
 struct AceRects {
-    RECT tierFast, tierQual, think, instr, durBtn, offBtn, gen, folder;
-    RECT prog, statusLine, takesLbl, modelsTxt, ledTxt, ledBox, xClose;
+    RECT tierFast, tierQual, think, instr, ramCache, freeIdle, orch, durBtn, offBtn, gen, folder;
+    RECT prog, statusLine, jobsLbl, modelsTxt, ledTxt, ledBox, xClose;
     RECT engPy, engCpp, setupBtn;
     RECT wizStatus, wizNote, wizProg, wizFolder, wizFast, wizQual, wizCancel;
     RECT row[6], rowAdd[6], rowPlay[6];
@@ -4451,19 +4635,22 @@ static void aceRects(AceRects& R) {
     R.tierQual   = { S(126), S(40),  S(238), S(74) };
     R.ledBox     = { S(244), S(40),  S(462), S(74) };
     R.ledTxt     = { S(262), S(40),  S(456), S(74) };
-    R.think      = { S(8),   S(220), S(118), S(240) };
-    R.instr      = { S(124), S(220), S(252), S(240) };
-    R.durBtn     = { S(8),   S(246), S(112), S(266) };
-    R.offBtn     = { S(118), S(246), S(234), S(266) };
-    R.gen        = { S(8),   S(272), S(300), S(304) };
-    R.folder     = { S(306), S(272), S(384), S(304) };
-    R.setupBtn   = { S(388), S(272), S(462), S(304) };
-    R.prog       = { S(8),   S(310), S(462), S(322) };
-    R.statusLine = { S(8),   S(324), S(462), S(338) };
-    R.takesLbl   = { S(8),   S(342), S(300), S(354) };
-    R.engPy      = { S(8),   S(444), S(58),  S(462) };
-    R.engCpp     = { S(62),  S(444), S(114), S(462) };
-    R.modelsTxt  = { S(122), S(444), S(462), S(462) };
+    R.think      = { S(8),   S(216), S(118), S(234) };
+    R.instr      = { S(124), S(216), S(252), S(234) };
+    R.ramCache   = { S(8),   S(238), S(148), S(256) };
+    R.freeIdle   = { S(152), S(238), S(288), S(256) };
+    R.orch       = { S(292), S(238), S(380), S(256) };
+    R.durBtn     = { S(8),   S(260), S(112), S(278) };
+    R.offBtn     = { S(118), S(260), S(234), S(278) };
+    R.gen        = { S(8),   S(282), S(300), S(312) };
+    R.folder     = { S(306), S(282), S(384), S(312) };
+    R.setupBtn   = { S(388), S(282), S(462), S(312) };
+    R.prog       = { S(8),   S(316), S(462), S(326) };
+    R.statusLine = { S(8),   S(328), S(462), S(340) };
+    R.jobsLbl    = { S(8),   S(342), S(340), S(352) };
+    R.engPy      = { S(8),   S(442), S(58),  S(460) };
+    R.engCpp     = { S(62),  S(442), S(114), S(460) };
+    R.modelsTxt  = { S(122), S(442), S(462), S(460) };
     R.wizStatus  = { S(12),  S(50),  S(458), S(66) };
     R.wizFolder  = { S(12),  S(74),  S(112), S(96) };
     R.wizFast    = { S(120), S(74),  S(252), S(96) };
@@ -4472,7 +4659,7 @@ static void aceRects(AceRects& R) {
     R.wizProg    = { S(12),  S(106), S(458), S(120) };
     R.wizNote    = { S(12),  S(124), S(458), S(142) };
     for (int i = 0; i < 6; i++) {
-        int y = S(356) + i * S(14);
+        int y = S(354) + i * S(14);
         R.row[i]     = { S(8),   y, S(398), y + S(13) };
         R.rowAdd[i]  = { S(402), y, S(430), y + S(13) };
         R.rowPlay[i] = { S(434), y, S(461), y + S(13) };
@@ -4514,6 +4701,9 @@ static const wchar_t* aceTipFor(int h) {
     case AH_ENGCPP: return L"C++ engine: generation runs inside MEQUAVAMP (native ONNX kernel - needs the onnx-internal-engine download in SETUP)";
     case AH_SETUP:  return L"SETUP: model folder and downloads - the first-run wizard";
     case AH_XCLOSE: return L"Close the studio - reopen it with the ACE button on the player";
+    case AH_RAMCACHE: return L"RAM CACHE: keep the engine models resident in system RAM - reloads are instant (first load happens in the background)";
+    case AH_FREEIDLE: return L"FREE ON IDLE: release model memory when the queue is empty - frees VRAM/RAM for ComfyUI, LLMs and video jobs; the next generation reloads (fast with RAM CACHE on)";
+    case AH_ORCH: return L"ORCHESTRATOR: publish the job queue + model memory state (ace\\orchestrator.json and /api/orch) so ComfyUI, LLM tools and video jobs can coordinate GPU usage - hold the queue or free VRAM on demand";
     case AH_WFOLDER:return L"Choose the folder for the ACE-Step models";
     case AH_WFAST:  return L"Download the fast set (~27 GB): turbo 2B DiT + LM 1.7B + VAE + text encoder";
     case AH_WQUAL:  return L"Download the quality set (~46 GB): adds the XL 4B DiT";
@@ -4692,10 +4882,12 @@ static void aceGenerate() {
 }
 
 static void aceTakeAdd(int row, bool play) {
-    if (row < 0 || row >= (int)g_aceTakes.size()) return;
-    std::wstring p = u8tow(g_aceTakes[row].file.c_str());
+    // rows are the merged JOBS view; only done rows carry a playable file
+    if (row < 0 || row >= (int)g_aceJobs.size()) return;
+    const AceJobRow& r = g_aceJobs[row];
+    if (!r.playable || r.file.empty()) return;
     std::vector<std::wstring> paths;
-    paths.push_back(p);
+    paths.push_back(r.file);
     int first = plAddFiles(paths);
     updateListCaption();
     if (play && first >= 0) playIndex(first);
@@ -4763,6 +4955,9 @@ static int aceHitAt(const POINT& pt, const AceRects& R) {
     if (PtInRect(&R.tierQual, pt)) return AH_TQ;
     if (PtInRect(&R.think, pt)) return AH_THINK;
     if (PtInRect(&R.instr, pt)) return AH_INSTR;
+    if (PtInRect(&R.ramCache, pt)) return AH_RAMCACHE;
+    if (PtInRect(&R.freeIdle, pt)) return AH_FREEIDLE;
+    if (PtInRect(&R.orch, pt)) return AH_ORCH;
     if (PtInRect(&R.durBtn, pt)) return AH_DUR;
     if (PtInRect(&R.offBtn, pt)) return AH_OFF;
     if (PtInRect(&R.gen, pt)) return AH_GEN;
@@ -4799,6 +4994,43 @@ static void aceClick(int h) {
         break;
     case AH_SETUP: g_aceWizForced = true; break;
     case AH_XCLOSE: toggleStudio(); break;
+    case AH_RAMCACHE:
+        g_aceRamCache = !g_aceRamCache;
+        saveSettings();
+        if (g_aceRamCache) {
+            if (g_aceEngine == 1) acecpp::preloadAsync();
+            else ace::preloadModelsAsync();
+        }
+        aceNote(g_aceRamCache ? "RAM cache on — models stay resident / page-cache warm"
+                              : "RAM cache off");
+        break;
+    case AH_ORCH:
+        g_aceOrch = !g_aceOrch;
+        saveSettings();
+        aceNote(g_aceOrch ? "orchestrator on — queue + memory state published "
+                           "(ace\\orchestrator.json, /api/orch)"
+                          : "orchestrator off");
+        break;
+    case AH_FREEIDLE:
+        g_aceFreeIdle = !g_aceFreeIdle;
+        saveSettings();
+        if (g_aceFreeIdle) {
+            if (g_aceEngine == 1) {
+                if (acecpp::releaseNow()) aceNote("internal engine: models freed from memory");
+                else aceNote("free-on-idle on — releases when the queue drains");
+            } else {
+                ace::Status wst = ace::readStatus();
+                if (!ace::workerAlive() || wst.state == "idle" || wst.state == "error") {
+                    ace::stopWorker();  // the worker holds the VRAM — stop it to free
+                    aceNote("python worker stopped — VRAM freed (restarts on next GENERATE)");
+                } else {
+                    aceNote("free-on-idle on — releases when the queue drains");
+                }
+            }
+        } else {
+            aceNote("free-on-idle off — models stay cached");
+        }
+        break;
     case AH_WFOLDER: acePickModelsDir(); g_aceMissing = aceFastSetMissing(); break;
     case AH_WFAST: aceWizFast(); break;
     case AH_WQUAL: aceWizQuality(); break;
@@ -4953,6 +5185,9 @@ static void acePaintAll(HDC dc) {
     sectionLabel(dc, { S(8), S(204), S(200), S(214) }, L"OPTIONS", cw);
     aceCheck(dc, R.think, L"THINKING", g_aceThink);
     aceCheck(dc, R.instr, L"INSTRUMENTAL", g_aceInstr);
+    aceCheck(dc, R.ramCache, L"RAM CACHE", g_aceRamCache != 0);
+    aceCheck(dc, R.freeIdle, L"FREE IDLE", g_aceFreeIdle != 0);
+    aceCheck(dc, R.orch, L"ORCH", g_aceOrch != 0);
     {
         wchar_t b[64];
         swprintf(b, 64, L"DUR: %s", ACE_DURS[g_aceDurIdx]);
@@ -5037,32 +5272,53 @@ static void acePaintAll(HDC dc) {
         SelectObject(dc, fo6);
     }
 
-    // ---- takes ----
+    // ---- jobs (engine queue + running + done takes) ----
     {
-        wchar_t tb[48];
-        swprintf(tb, 48, L"TAKES (%d)", (int)g_aceTakes.size());
-        sectionLabel(dc, R.takesLbl, tb, cw);
+        int nq = 0, ng = 0, nd = 0;
+        for (const auto& r : g_aceJobs) {
+            if (r.state == "done") nd++;
+            else if (r.state == "generating") ng++;
+            else if (r.state != "error") nq++;
+        }
+        wchar_t tb[64];
+        swprintf(tb, 64, L"JOBS  (%d queued \u00b7 %d gen \u00b7 %d done)", nq, ng, nd);
+        sectionLabel(dc, R.jobsLbl, tb, cw);
     }
-    for (int i = 0; i < 6 && i < (int)g_aceTakes.size(); i++) {
-        const ace::Take& t = g_aceTakes[i];
+    for (int i = 0; i < 6 && i < (int)g_aceJobs.size(); i++) {
+        const AceJobRow& r = g_aceJobs[i];
         RECT rr = R.row[i];
         fillR(dc, rr, i == g_aceSel ? theme::SEL_BG : ((i % 2) ? theme::PANEL : theme::PANEL2));
         if (i == g_aceSel) {
             RECT bar = { rr.left, rr.top, rr.left + S(2), rr.bottom };
             fillR(dc, bar, theme::RED);
         }
-        std::wstring line = baseNameNoExt(u8tow(t.file.c_str()));
-        if (t.duration > 0) line += L"  \u00b7  " + fmtTime(t.duration);
-        if (t.bpm > 0) { wchar_t b[16]; swprintf(b, 16, L" \u00b7 %dbpm", t.bpm); line += b; }
+        std::wstring line;
+        COLORREF col = theme::TEXT_DIM;
+        if (r.state == "generating") {
+            wchar_t b[8];
+            swprintf(b, 8, L"  %d%%", r.pct);
+            line = L"\u25b8 " + u8tow(r.text.c_str()) + b;
+            col = theme::LED_TXT;
+        } else if (r.state == "queued") {
+            line = L"\u2022 " + u8tow(r.text.c_str());
+        } else if (r.state == "error") {
+            line = L"\u2715 " + u8tow(r.text.c_str());
+            col = theme::RED_HI;
+        } else {
+            line = u8tow(r.text.c_str());
+            col = i == g_aceSel ? theme::TEXT : theme::TEXT_DIM;
+        }
         SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, i == g_aceSel ? theme::TEXT : theme::TEXT_DIM);
+        SetTextColor(dc, col);
         RECT tr3 = { rr.left + S(6), rr.top, rr.right - S(2), rr.bottom };
         DrawTextW(dc, line.c_str(), -1, &tr3,
                   DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
-        aceBtn(dc, R.rowAdd[i], L"ADD", g_aceHov == AH_ADD0 + i, false, false, g.fTiny,
-               i == g_aceSel ? theme::TEXT : theme::TEXT_DIM);
-        aceBtn(dc, R.rowPlay[i], L"PLAY", g_aceHov == AH_PLAY0 + i, false, false, g.fTiny,
-               i == g_aceSel ? theme::TEXT : theme::TEXT_DIM);
+        if (r.playable) {
+            aceBtn(dc, R.rowAdd[i], L"ADD", g_aceHov == AH_ADD0 + i, false, false, g.fTiny,
+                   i == g_aceSel ? theme::TEXT : theme::TEXT_DIM);
+            aceBtn(dc, R.rowPlay[i], L"PLAY", g_aceHov == AH_PLAY0 + i, false, false, g.fTiny,
+                   i == g_aceSel ? theme::TEXT : theme::TEXT_DIM);
+        }
     }
 
     // ---- bottom: engine + models dir ----
@@ -5185,6 +5441,11 @@ static LRESULT CALLBACK AceProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         if (wParam) {
             ace::ensureDirs();
             acePollStart();
+            if (g_aceEngine == 1) {
+                if (g_aceRamCache) acecpp::preloadAsync();
+            } else if (g_aceRamCache) {
+                ace::preloadModelsAsync();
+            }
         } else {
             InterlockedIncrement(&g_acePollGen);  // hidden -> let it exit
         }
@@ -5198,6 +5459,7 @@ static LRESULT CALLBACK AceProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         g_aceSt = snap.st;
         g_aceAlive = snap.alive;
         g_aceTakes = snap.takes;
+        g_aceJobs = snap.jobs;
         g_aceMissing = snap.missing;
         g_aceMissingNames = snap.missingNames;
         g_aceModelsDir = snap.modelsDir;

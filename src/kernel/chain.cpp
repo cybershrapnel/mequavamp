@@ -9,18 +9,13 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <new>
+#include <mutex>
 
 namespace kernel {
 namespace {
 
 // ---------------------------------------------------------------- utilities
-std::wstring a2w(const char* s) {
-    if (!s || !*s) return L"";
-    int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
-    std::wstring w(n > 0 ? n - 1 : 0, L'\0');
-    if (n > 0) MultiByteToWideChar(CP_UTF8, 0, s, -1, &w[0], n);
-    return w;
-}
 
 bool fileExists(const std::wstring& p) {
     DWORD a = GetFileAttributesW(p.c_str());
@@ -152,7 +147,76 @@ struct SessionCache {
 };
 SessionCache& sessCache() { static SessionCache c; return c; }
 
+// Serializes load/release/preload. Inference itself is single-job (one queue
+// thread), so it runs unlocked; this mutex only prevents a startup RAM-CACHE
+// preload from racing a job's first-session load (double load = UB) or a
+// release from yanking sessions under a runner.
+std::mutex g_sessMtx;
+
+std::wstring a2wL2(const std::string& s) {
+    if (s.empty()) return L"";
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
+    std::wstring w(n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), &w[0], n);
+    return w;
+}
+
+// Load (or reload) all four graphs. Caller holds g_sessMtx.
+// Returns false + narrow err on failure.
+bool loadSessionsLocked(const std::wstring& onnxDir, std::string* oerr) {
+    SessionCache& sc = sessCache();
+    auto loadOne = [&](OrtSession* s, const std::wstring& rel, const char* tag) -> bool {
+        if (!s->load(onnxDir + rel, 0, oerr)) {
+            *oerr = std::string(tag) + ": " + *oerr;
+            return false;
+        }
+        return true;
+    };
+    if (!loadOne(&sc.qwen, L"\\encoders\\qwen3_embedding.onnx", "qwen3")) return false;
+    if (!loadOne(&sc.cond, L"\\encoders\\condition_encoder_int8.onnx", "condition")) return false;
+    if (!loadOne(&sc.dit, L"\\dit\\fp32\\dit_step.onnx", "dit")) return false;
+    if (!loadOne(&sc.vae, L"\\vae\\vae_decoder.onnx", "vae")) return false;
+    sc.dir = onnxDir;
+    sc.ok = true;
+    return true;
+}
+
 }  // namespace
+
+bool sessionsLoaded() { return sessCache().ok; }
+
+namespace {
+// Caller holds g_sessMtx.
+void releaseSessionsLocked() {
+    SessionCache& sc = sessCache();
+    if (!sc.ok) return;
+    // destroy in reverse load order; each dtor frees its weights
+    sc.vae.~OrtSession(); new (&sc.vae) OrtSession();
+    sc.dit.~OrtSession(); new (&sc.dit) OrtSession();
+    sc.cond.~OrtSession(); new (&sc.cond) OrtSession();
+    sc.qwen.~OrtSession(); new (&sc.qwen) OrtSession();
+    sc.ok = false;
+    sc.dir.clear();
+}
+}  // namespace
+
+void releaseSessions() {
+    std::lock_guard<std::mutex> lk(g_sessMtx);
+    releaseSessionsLocked();
+}
+
+bool preloadSessions(const std::wstring& onnxDir, std::wstring* err) {
+    std::lock_guard<std::mutex> lk(g_sessMtx);
+    SessionCache& sc = sessCache();
+    std::string oerr;
+    if (sc.ok && sc.dir == onnxDir) return true;
+    if (sc.ok) releaseSessionsLocked();
+    if (!loadSessionsLocked(onnxDir, &oerr)) {
+        if (err) *err = a2wL2(oerr);
+        return false;
+    }
+    return true;
+}
 
 // ---------------------------------------------------------------------------
 bool chainReady(const std::wstring& onnxDir, const std::wstring& silenceBin,
@@ -199,25 +263,18 @@ bool runChain(const ChainParams& p, const std::wstring& outWav, std::wstring* er
     for (size_t i = 0; i < lid.size(); i++) lids[i] = lid[i];
     std::vector<int64_t> pmask(pid.size(), 1), lmask(lid.size(), 1);
 
-    // ---- 2. sessions (cached across runs) -----------------------------------
+    // ---- 2. sessions (cached across runs; RAM-CACHE / FREE-IDLE policy) -----
     SessionCache& sc = sessCache();
     std::string oerr;
     if (!sc.ok || sc.dir != p.onnxDir) {
-        prog(3, L"load models");
-        auto loadOne = [&](OrtSession* s, const std::wstring& rel, const char* tag) -> bool {
-            if (!s->load(p.onnxDir + rel, 0, &oerr)) {
-                if (err) *err = a2w(tag) + L": " + std::wstring(oerr.begin(), oerr.end());
+        std::lock_guard<std::mutex> lm(g_sessMtx);
+        if (!sc.ok || sc.dir != p.onnxDir) {  // re-check: a preload may have landed
+            prog(3, L"load models");
+            if (!loadSessionsLocked(p.onnxDir, &oerr)) {
+                if (err) *err = a2wL2(oerr);
                 return false;
             }
-            return true;
-        };
-        if (!loadOne(&sc.qwen, L"\\encoders\\qwen3_embedding.onnx", "qwen3")) return false;
-        if (cancelled()) { if (err) *err = L"cancelled"; return false; }
-        if (!loadOne(&sc.cond, L"\\encoders\\condition_encoder_int8.onnx", "condition")) return false;
-        if (!loadOne(&sc.dit, L"\\dit\\fp32\\dit_step.onnx", "dit")) return false;
-        if (!loadOne(&sc.vae, L"\\vae\\vae_decoder.onnx", "vae")) return false;
-        sc.dir = p.onnxDir;
-        sc.ok = true;
+        }
     }
     OrtSession& qwen = sc.qwen;
     OrtSession& cond = sc.cond;

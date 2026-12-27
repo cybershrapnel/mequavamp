@@ -1,9 +1,14 @@
 // MEQUAVAMP - ACE-Step generation bridge implementation
 #include "ace.h"
+#include "acecpp.h"
 #include "common.h"
 #include <cstdlib>
 #include <cctype>
 #include <cwchar>
+#include <cstdio>
+#include <cstring>
+#include <thread>
+#include <atomic>
 
 namespace ace {
 namespace {
@@ -284,6 +289,97 @@ std::vector<std::wstring> listModelDirs() {
 
 bool modelPresent(const std::wstring& name) {
     return GetFileAttributesW((g_models + L"\\" + name).c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+// ------------------------------------------------- idle policy / orchestrator
+namespace {
+
+std::atomic<bool> g_hold{false};
+
+std::wstring iniFile() {
+    std::wstring j = jobsDir();
+    size_t p = j.find_last_of(L"\\");
+    std::wstring dir = (p == std::wstring::npos) ? j : j.substr(0, p);
+    return dir + L"\\mequavamp.ini";
+}
+
+int iniInt2(const wchar_t* key, int def) {
+    wchar_t b[16] = L"";
+    GetPrivateProfileStringW(L"Main", key, L"", b, 16, iniFile().c_str());
+    return b[0] ? _wtoi(b) : def;
+}
+
+}  // namespace
+
+void writeIdlePolicy() {
+    bool ram = iniInt2(L"AceRamCache", 0) != 0;
+    bool freeIdle = iniInt2(L"AceFreeIdle", 0) != 0;
+    bool orch = iniInt2(L"AceOrch", 0) != 0;
+    char buf[256];
+    snprintf(buf, sizeof(buf),
+             "{\"ram_cache\":%s,\"free_idle\":%s,\"orch\":%s,\"hold\":%s,\"ts\":%.0f}",
+             ram ? "true" : "false", freeIdle ? "true" : "false",
+             orch ? "true" : "false", g_hold.load() ? "true" : "false", nowEpoch());
+    std::wstring path = jobsDir() + L"\\idle_policy.json";
+    std::wstring tmp = path + L".tmp";
+    FILE* f = _wfopen(tmp.c_str(), L"wb");
+    if (!f) return;
+    fwrite(buf, 1, strlen(buf), f);
+    fclose(f);
+    _wremove(path.c_str());
+    _wrename(tmp.c_str(), path.c_str());
+}
+
+void setHold(bool h) {
+    g_hold = h;
+    acecpp::setHold(h);   // internal engine
+    writeIdlePolicy();    // python worker reads this between jobs
+}
+
+bool hold() { return g_hold.load(); }
+
+bool freeVramNow(std::string* why) {
+    if (acecpp::queueBusy()) { if (why) *why = "internal queue busy"; return false; }
+    Status st = readStatus();
+    if (workerAlive() && (st.state == "generating" || st.state == "loading" ||
+                          st.state == "boot")) {
+        if (why) *why = "python worker is generating";
+        return false;
+    }
+    acecpp::releaseNow();  // internal-engine sessions (no-op when not resident)
+    stopWorker();          // python worker (no-op when not running) — frees its VRAM
+    return true;
+}
+
+// RAM CACHE (python engine): warm the OS page cache for the model files so
+// the next worker init reads from RAM instead of disk. Background, once.
+void preloadModelsAsync() {
+    static std::atomic<bool> running{false};
+    bool expected = false;
+    if (!running.compare_exchange_strong(expected, true)) return;
+    std::wstring models = g_models;
+    std::thread([models]() {
+        static const wchar_t* comps[] = {
+            L"acestep-v15-turbo", L"acestep-5Hz-lm-1.7B", L"vae", L"Qwen3-Embedding-0.6B"
+        };
+        std::vector<char> buf(1 << 20);
+        for (const wchar_t* c : comps) {
+            std::wstring dir = models + L"\\" + c;
+            WIN32_FIND_DATAW fd;
+            HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+            if (h == INVALID_HANDLE_VALUE) continue;
+            do {
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                std::wstring f = dir + L"\\" + fd.cFileName;
+                FILE* fp = _wfopen(f.c_str(), L"rb");
+                if (!fp) continue;
+                while (fread(buf.data(), 1, buf.size(), fp) > 0) { /* page cache */ }
+                fclose(fp);
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+        }
+        running = false;
+    }).detach();
 }
 
 }  // namespace ace

@@ -58,4 +58,11 @@ std::vector<Take> scanTakes(int max = 64);  // done/*.json flattened, newest fir
 std::vector<std::wstring> listModelDirs();  // immediate subdirectories of models dir
 bool modelPresent(const std::wstring& name);
 
+// --- idle policy / orchestrator (shared by Studio, web server, agent) ---
+void writeIdlePolicy();             // (re)write ace\idle_policy.json from ini + hold
+void setHold(bool h);               // pause/resume queue processing (both engines)
+bool hold();
+bool freeVramNow(std::string* why); // coordinate: release ALL model memory when idle
+void preloadModelsAsync();          // RAM CACHE (python): warm the OS page cache
+
 }  // namespace ace

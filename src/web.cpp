@@ -474,6 +474,48 @@ void route(SOCKET s, const Request& rq) {
         respondJson(s, 200, r);
         return;
     }
+    if (path == "/api/orch") {
+        // orchestrator state + commands for other apps (gated by [Main] AceOrch)
+        std::wstring jd = ace::jobsDir();
+        size_t pp = jd.find_last_of(L"\\");
+        std::wstring ipath = (pp == std::wstring::npos ? jd : jd.substr(0, pp)) + L"\\mequavamp.ini";
+        wchar_t ob[8] = L"0";
+        GetPrivateProfileStringW(L"Main", L"AceOrch", L"0", ob, 8, ipath.c_str());
+        if (ob[0] != L'1') { respondErr(s, 404, "orchestrator off"); return; }
+        if (rq.method == "POST") {
+            mj::Ptr v;
+            std::string perr;
+            if (!mj::parse(rq.body, v, perr) || !v || !v->isObj()) {
+                respondErr(s, 400, "body must be a JSON object");
+                return;
+            }
+            std::string name = v->getS("cmd");
+            if (name == "free_vram") {
+                std::string why;
+                bool ok = ace::freeVramNow(&why);
+                respondJson(s, 200, std::string("{\"ok\":") + (ok ? "true" : "false") +
+                            ",\"why\":\"" + why + "\"}");
+            } else if (name == "hold") {
+                ace::setHold(true);
+                respondJson(s, 200, "{\"ok\":true,\"hold\":true}");
+            } else if (name == "release") {
+                ace::setHold(false);
+                respondJson(s, 200, "{\"ok\":true,\"hold\":false}");
+            } else {
+                respondErr(s, 400, "cmd must be free_vram|hold|release");
+            }
+            return;
+        }
+        FILE* f = _wfopen((ace::jobsDir() + L"\\orchestrator.json").c_str(), L"rb");
+        if (!f) { respondErr(s, 404, "no orchestrator state yet"); return; }
+        std::string body;
+        char bb[4096];
+        size_t rd;
+        while ((rd = fread(bb, 1, sizeof(bb), f)) > 0) body.append(bb, rd);
+        fclose(f);
+        respondJson(s, 200, body);
+        return;
+    }
     if (path == "/api/audio") {
         if (!c.lib && !c.gen) { respondErr(s, 403, "serving disabled"); return; }
         std::string p = urlDecode(queryGet(rq.query, "path"));
