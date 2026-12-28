@@ -268,6 +268,39 @@ static CRITICAL_SECTION g_acePollCs;
 static bool g_acePollCsInit = false;
 static volatile LONG g_acePollGen = 0;   // generation: only the newest poller lives
 static HANDLE g_hAcePoll = nullptr;
+// ---- cross-app GPU orchestration helpers (shared %APPDATA%\gpu-orch) ----
+static std::wstring gpuOrchDir() {
+    wchar_t ad[1024];
+    if (GetEnvironmentVariableW(L"APPDATA", ad, 1024) == 0) return L"";
+    return std::wstring(ad) + L"\\gpu-orch";
+}
+static bool readUtf8File(const std::wstring& p, std::string& out) {
+    FILE* f = _wfopen(p.c_str(), L"rb");
+    if (!f) return false;
+    out.clear();
+    char b[4096];
+    size_t r;
+    while ((r = fread(b, 1, sizeof(b), f)) > 0) out.append(b, r);
+    fclose(f);
+    return true;
+}
+static std::string jsonStrValue(const std::string& j, const std::string& key) {
+    size_t k = j.find("\"" + key + "\"");
+    if (k == std::string::npos) return "";
+    k = j.find(':', k);
+    if (k == std::string::npos) return "";
+    k = j.find('"', k);
+    if (k == std::string::npos) return "";
+    size_t e = j.find('"', k + 1);
+    if (e == std::string::npos) return "";
+    return j.substr(k + 1, e - k - 1);
+}
+static bool isJsonObj(const std::string& s) {
+    size_t i = 0;
+    while (i < s.size() && (unsigned char)s[i] <= 32) ++i;
+    return i < s.size() && s[i] == '{';
+}
+
 struct AcePollState {
     ace::Status st;
     bool alive = false;
@@ -412,6 +445,25 @@ static DWORD WINAPI acePollFn(LPVOID pv) {
                 if (!doneIds.empty()) doneIds += ",";
                 doneIds += "\"" + orchEsc(t.id) + "\"";
             }
+            // ---- cross-app GPU orchestration view ----
+            // gpu_owner = who holds the GPU right now; peer = that app's published
+            // state (queue / vram). Both live in the shared %APPDATA%\gpu-orch dir
+            // so MEQUAVAMP and peer apps (e.g. ltx-strata) can coordinate one GPU.
+            std::wstring god = gpuOrchDir();
+            std::string gpuOwnerObj = "null", peerObj = "null";
+            if (!god.empty()) {
+                std::string oj;
+                if (readUtf8File(god + L"\\gpu-owner.json", oj) && isJsonObj(oj))
+                    gpuOwnerObj = oj;
+                std::string owner = jsonStrValue(oj, "owner");
+                if (!owner.empty() && owner != "mequavamp") {
+                    std::wstring ppath = god + L"\\" +
+                        std::wstring(owner.begin(), owner.end()) + L".json";
+                    std::string pj;
+                    if (readUtf8File(ppath, pj) && isJsonObj(pj))
+                        peerObj = pj;
+                }
+            }
             std::string j = "{\"ts\":" + std::to_string((long long)time(nullptr)) +
                 ",\"engine\":\"" + (g_aceEngine == 1 ? "internal" : "python") + "\"" +
                 ",\"hold\":" + (ace::hold() ? "true" : "false") +
@@ -421,15 +473,23 @@ static DWORD WINAPI acePollFn(LPVOID pv) {
                 ",\"vram_mb\":" + std::to_string(ns.st.vramMb) +
                 ",\"ram_cache\":" + (g_aceRamCache ? "true" : "false") +
                 ",\"free_idle\":" + (g_aceFreeIdle ? "true" : "false") +
-                ",\"done\":[" + doneIds + "]}";
-            std::wstring opath = ace::jobsDir() + L"\\orchestrator.json";
-            std::wstring otmp = opath + L".tmp";
-            FILE* of = _wfopen(otmp.c_str(), L"wb");
-            if (of) {
-                fwrite(j.data(), 1, j.size(), of);
-                fclose(of);
-                _wremove(opath.c_str());
-                _wrename(otmp.c_str(), opath.c_str());
+                ",\"done\":[" + doneIds + "]" +
+                ",\"gpu_owner\":" + gpuOwnerObj +
+                ",\"peer\":" + peerObj + "}";
+            auto orchWriteAtomic = [](const std::wstring& path, const std::string& payload) {
+                std::wstring tmp = path + L".tmp";
+                FILE* of = _wfopen(tmp.c_str(), L"wb");
+                if (of) {
+                    fwrite(payload.data(), 1, payload.size(), of);
+                    fclose(of);
+                    _wremove(path.c_str());
+                    _wrename(tmp.c_str(), path.c_str());
+                }
+            };
+            orchWriteAtomic(ace::jobsDir() + L"\\orchestrator.json", j);
+            if (!god.empty()) {
+                CreateDirectoryW(god.c_str(), nullptr);
+                orchWriteAtomic(god + L"\\mequavamp.json", j);
             }
         }
         acePollLock(); g_aps = ns; acePollUnlock();

@@ -58,6 +58,101 @@ def write_json(path, obj):
     os.replace(tmp, str(path))
 
 
+# --------------------------------------------------------------------------
+# Cross-app GPU orchestration.
+#
+# A shared dir (%APPDATA%\gpu-orch) lets every GPU app on the box agree on who
+# holds the GPU, so MEQUAVAMP's ACE-Step worker and e.g. ltx-strata (LTX-Video)
+# never OOM each other on one card. Protocol (see docs/GPU_ORCHESTRATOR.md):
+#   gpu-owner.json   {"owner": "<app>"|null, "ts": <epoch>, "ttl": <sec>}
+#   <app>.json       each app's published state (queue depth, vram, wants_gpu)
+# The holder must refresh ts during work (we do, from the progress callback);
+# a lock older than ttl is considered stale (holder crashed) and may be taken.
+# --------------------------------------------------------------------------
+GPU_ORCH_DIR = Path(os.environ.get("APPDATA") or (Path.home() / "AppData" / "Roaming")) / "gpu-orch"
+GPU_ORCH_ME = "mequavamp"
+GPU_ORCH_TTL = 240.0        # seconds a lock stays valid without a refresh
+GPU_ORCH_MAX_WAIT = 1800.0  # last-resort deadlock escape (then take it anyway)
+
+
+def _orch_read(path):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def gpu_peer_holder():
+    """Name of the app currently holding a FRESH gpu lock (other than us), else None."""
+    o = _orch_read(GPU_ORCH_DIR / "gpu-owner.json")
+    if not o:
+        return None
+    owner = o.get("owner")
+    if not owner or owner == GPU_ORCH_ME:
+        return None
+    ttl = float(o.get("ttl") or GPU_ORCH_TTL)
+    if time.time() - float(o.get("ts") or 0) <= ttl:
+        return str(owner)
+    return None
+
+
+def gpu_acquire(force=False):
+    """Take GPU ownership if free / stale / ours (or force). True if we hold it."""
+    try:
+        GPU_ORCH_DIR.mkdir(parents=True, exist_ok=True)
+        if not force:
+            o = _orch_read(GPU_ORCH_DIR / "gpu-owner.json")
+            if o and o.get("owner") and o.get("owner") != GPU_ORCH_ME:
+                ttl = float(o.get("ttl") or GPU_ORCH_TTL)
+                if time.time() - float(o.get("ts") or 0) <= ttl:
+                    return False  # a live peer holds it
+        write_json(GPU_ORCH_DIR / "gpu-owner.json",
+                   {"owner": GPU_ORCH_ME, "ts": time.time(), "ttl": GPU_ORCH_TTL})
+        return True
+    except OSError:
+        return True  # never block generation on the coordination layer
+
+
+def gpu_refresh():
+    try:
+        o = _orch_read(GPU_ORCH_DIR / "gpu-owner.json")
+        if o and o.get("owner") == GPU_ORCH_ME:
+            write_json(GPU_ORCH_DIR / "gpu-owner.json",
+                       {"owner": GPU_ORCH_ME, "ts": time.time(),
+                        "ttl": float(o.get("ttl") or GPU_ORCH_TTL)})
+    except OSError:
+        pass
+
+
+def gpu_release():
+    try:
+        o = _orch_read(GPU_ORCH_DIR / "gpu-owner.json")
+        if o and o.get("owner") == GPU_ORCH_ME:
+            write_json(GPU_ORCH_DIR / "gpu-owner.json",
+                       {"owner": None, "ts": time.time(), "ttl": GPU_ORCH_TTL})
+    except OSError:
+        pass
+
+
+def gpu_wait_for_turn(on_wait=None, max_wait=GPU_ORCH_MAX_WAIT):
+    """Block until we hold the GPU (peer released / lock stale), heartbeating via
+    on_wait(peer) each poll so the player never sees us as dead. Returns True once
+    held; force-takes after max_wait so a hung peer can't deadlock us forever."""
+    t0 = time.time()
+    while True:
+        if gpu_acquire():
+            return True
+        peer = gpu_peer_holder()
+        if on_wait:
+            try:
+                on_wait(peer)
+            except Exception:
+                pass
+        if time.time() - t0 >= max_wait:
+            return gpu_acquire(force=True)  # peer hung/crashed without stale lock
+        time.sleep(2.0)
+
+
 def main():
     ap = argparse.ArgumentParser(description="MEQUAVAMP ACE-Step worker")
     ap.add_argument("--repo", required=True, help="ACE-Step-1.5 checkout (project_root)")
@@ -246,6 +341,7 @@ def main():
         return params, config
 
     def prog(ratio, desc=""):
+        gpu_refresh()  # keep the cross-app GPU lock fresh during a long generation
         try:
             r = float(ratio)
         except (TypeError, ValueError):
@@ -264,6 +360,12 @@ def main():
         dit_offload = bool(job["dit_offload"]) if "dit_offload" in job else auto_dit_offload
         quant = job["quant"] if job.get("quant") else auto_quant
         try:
+            # Cross-app GPU orchestration: yield to whichever peer app holds the
+            # GPU (heartbeating while we wait so the player sees us alive), then
+            # take it and hold it for the whole job (model load + generate).
+            gpu_wait_for_turn(on_wait=lambda peer: status(
+                state="waiting_gpu",
+                desc=f"GPU held by {peer or 'peer app'} - waiting our turn"))
             ensure_dit(dit_name, offload, dit_offload, quant)
             if thinking:
                 # LM residency: quality tier on small cards offloads the LM too —
@@ -306,6 +408,8 @@ def main():
             except OSError:
                 pass
             status(state="idle", msg=f"error {jid}: {err.splitlines()[-1][:300]}")
+        finally:
+            gpu_release()  # hand the GPU back so a peer app can run
 
     status(state="idle",
            msg=f"worker ready ({tier_name}, vram {vram['gb']:.1f}GB free {free0:.1f}GB, "
