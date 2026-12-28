@@ -137,6 +137,8 @@ struct QJob {
     int durationSec = 10;
     long long seed = 0;
     std::wstring outPath;
+    std::string title;          // user-chosen name (recorded in the done json)
+    bool instrumental = false;
 };
 std::vector<QJob> g_q;
 std::mutex g_qmtx;
@@ -179,9 +181,9 @@ void runQueue() {
         // is skipped — it hits a RoPE mask-shape quirk in the export; the
         // kernel falls back to the static 10 s graph for that one value.
         p.T = (int)(job.durationSec * 25.0 + 0.5);
-        if (p.T < 125) p.T = 125;
+        if (p.T < 250) p.T = 250;   // spec minimum 10 s = T 250 (graphs verified >= 250)
         if (p.T > 15000) p.T = 15000;
-        if (p.T == 375) p.T = 374;  // 15 s -> 14.96 s (avoid the quirk)
+        if (p.T % 2) p.T -= 1;      // odd T breaks RoPE/halving (old 375->374 quirk, generalized)
         p.preferDynDiT = true;
         p.cancel = &g_cancel;
         p.progress = [&](int pct, const std::wstring& stage) {
@@ -195,8 +197,12 @@ void runQueue() {
         if (ok) {
             std::string done = "{\"id\":\"" + jsonEsc(job.id) + "\",\"ok\":true,\"files\":[\"" +
                 jsonEsc(w2aL(job.outPath)) + "\"],\"seeds\":[" + std::to_string(job.seed) + "],\"bpm\":null,"
-                "\"duration\":10.0,\"keyscale\":null,\"tier\":\"fast-cpp\",\"dit\":\"onnx-dit-fp32\","
-                "\"lm\":null,\"secs\":" + secsB + "}";
+                "\"duration\":" + std::to_string(job.durationSec) + ",\"keyscale\":null,\"tier\":\"fast-cpp\","
+                "\"dit\":\"onnx-dit-fp32\",\"lm\":null,\"secs\":" + secsB +
+                ",\"title\":\"" + jsonEsc(job.title) + "\""
+                ",\"caption\":\"" + jsonEsc(job.caption) + "\""
+                ",\"lyrics\":\"" + jsonEsc(job.lyrics) + "\""
+                ",\"instrumental\":" + (job.instrumental ? "true" : "false") + "}";
             writeFileAtom(ace::jobsDir() + L"\\done\\" + a2wL(job.id.c_str()) + L".json", done);
         } else {
             std::string failed = "{\"id\":\"" + jsonEsc(job.id) + "\",\"ok\":false,\"error\":\"" +
@@ -326,7 +332,7 @@ bool queueGenerate(const mj::Ptr& params, const std::wstring& outPath, std::stri
         double d = params->getN("duration", -1);
         if (d > 0) durSec = (int)(d + 0.5);
     }
-    if (durSec < 5) durSec = 5;
+    if (durSec < 10) durSec = 10;   // ACE-Step spec: 10..600 s (graphs verified from T=250)
     if (durSec > 600) durSec = 600;
     QJob j;
     j.id = w2aL(idW.c_str());
@@ -337,6 +343,8 @@ bool queueGenerate(const mj::Ptr& params, const std::wstring& outPath, std::stri
     j.durationSec = durSec;
     j.seed = seed;
     j.outPath = outPath;
+    j.title = params ? params->getS("title") : std::string();
+    j.instrumental = params && params->getB("instrumental", false);
     {
         std::lock_guard<std::mutex> lk(g_qmtx);
         g_q.push_back(j);

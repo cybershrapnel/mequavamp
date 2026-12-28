@@ -33,6 +33,10 @@ struct Take {
     double duration = 0;
     double secs = 0;                 // generation wall time
     std::string keyscale, tier, dit, lm;
+    std::string prompt;              // caption used (REUSE PROMPT)
+    std::string lyrics;              // lyrics used ("[Instrumental]" for instrumentals)
+    bool instrumental = false;
+    std::string title;               // user-chosen title (may be empty)
 };
 
 // --- directories (defaults point at J:\AceStep; the player overrides from ini) ---

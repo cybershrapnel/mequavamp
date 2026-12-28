@@ -168,7 +168,9 @@ enum { AH_NONE = 0, AH_TF, AH_TQ, AH_THINK, AH_INSTR, AH_DUR, AH_OFF, AH_GEN,
        AH_FOLDER, AH_ROW0, AH_ADD0 = AH_ROW0 + 6, AH_PLAY0 = AH_ROW0 + 12,
        AH_ENGPY = AH_PLAY0 + 6, AH_ENGCPP, AH_SETUP, AH_WFOLDER, AH_WFAST, AH_WQUAL, AH_WCANCEL,
        AH_WLOC_ONNX, AH_WDL_ONNX,
-       AH_XCLOSE, AH_RAMCACHE, AH_FREEIDLE, AH_ORCH, AH_QUEUE_TOGGLE };
+       AH_XCLOSE, AH_RAMCACHE, AH_FREEIDLE, AH_ORCH, AH_QUEUE_TOGGLE,
+       AH_REMIX, AH_REMIX_CLR, AH_MAX,
+       AH_LYR0 = AH_MAX + 1, AH_PRM0 = AH_LYR0 + 6, AH_SNG0 = AH_PRM0 + 6 };
 static int g_aceTier = 0;          // 0 = fast (2B turbo), 1 = quality (4B XL turbo)
 static bool g_aceThink = true;     // use the 5Hz LM (richer results, slower)
 static bool g_aceInstr = false;    // instrumental (no vocals)
@@ -196,17 +198,22 @@ static int g_aceRamCache = 0;       // keep/warm engine models in system RAM
 static int g_aceFreeIdle = 0;       // release model memory when the queue drains
 static int g_aceOrch = 1;           // orchestrator: publish queue + memory state
 static bool g_aceQueueOpen = true;  // JOBS detail rows expanded (NOW-bar dropdown)
+static bool g_aceMaximized = false; // studio maximized (normal size OR maximized - never resized)
+static RECT g_aceNormalRect = { 0, 0, 0, 0 };   // saved normal-mode rect (session)
+static std::wstring g_aceRemixSrc;              // remix source audio = base latent (empty = off)
 static inline int aceH() { return g_aceQueueOpen ? ACEH_EXP : ACEH_COL; }
 
 // One row of the merged JOBS view: engine queue + running + done takes.
 struct AceJobRow {
     std::string id;
-    std::string text;      // display line (caption / desc / take name+meta)
-    std::string state;     // queued | generating | done | error
+    std::string text;      // display line (caption / desc / take name+meta / error)
+    std::string state;     // queued | generating | done | failed
     int pct = 0;
     std::wstring file;     // done rows only
     double duration = 0;
     bool playable = false;
+    std::string prompt;    // caption used (REUSE PROMPT) - done rows
+    std::string lyrics;    // lyrics used (REUSE LYRICS) - done rows
 };
 static std::vector<AceJobRow> g_aceJobs;
 static bool g_aceMissing = false;   // fast set incomplete (refreshed by the timer)
@@ -409,7 +416,52 @@ static DWORD WINAPI acePollFn(LPVOID pv) {
                 r.file = u8tow(t.file.c_str());
                 r.duration = t.duration;
                 r.playable = true;
+                r.prompt = t.prompt;
+                r.lyrics = t.lyrics;
                 ns.jobs.push_back(r);
+            }
+            // failed jobs - visible with the reason (last 30 min, newest first, max 2)
+            {
+                struct FI { std::wstring name; FILETIME ft; };
+                std::vector<FI> fis;
+                WIN32_FIND_DATAW ff;
+                HANDLE hf = FindFirstFileW((ace::jobsDir() + L"\\failed\\*.json").c_str(), &ff);
+                if (hf != INVALID_HANDLE_VALUE) {
+                    do {
+                        if (!(ff.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+                            fis.push_back({ ff.cFileName, ff.ftLastWriteTime });
+                    } while (FindNextFileW(hf, &ff));
+                    FindClose(hf);
+                }
+                std::sort(fis.begin(), fis.end(), [](const FI& a, const FI& b) {
+                    return CompareFileTime(&a.ft, &b.ft) > 0;
+                });
+                FILETIME ftNow; GetSystemTimeAsFileTime(&ftNow);
+                auto ft2ull = [](const FILETIME& ft) -> unsigned long long {
+                    return ((unsigned long long)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+                };
+                unsigned long long nowU = ft2ull(ftNow);
+                const unsigned long long HALF_HOUR = 30ull * 60ull * 10000000ull;
+                int nf = 0;
+                for (auto& fi : fis) {
+                    if (nf >= 2) break;
+                    if (nowU - ft2ull(fi.ft) > HALF_HOUR) break;   // older failures scroll off
+                    std::string txt;
+                    if (!readTextFileW(ace::jobsDir() + L"\\failed\\" + fi.name, txt)) continue;
+                    mj::Ptr v; std::string perr;
+                    if (!mj::parse(txt, v, perr) || !v || !v->isObj()) continue;
+                    AceJobRow r;
+                    r.id = v->getS("id");
+                    std::string e = v->getS("error");
+                    if (e.empty()) e = "failed";
+                    size_t nl2 = e.find('\n');
+                    if (nl2 != std::string::npos) e = e.substr(0, nl2);
+                    if (e.size() > 90) e = e.substr(0, 87) + "...";
+                    r.text = e;
+                    r.state = "failed";
+                    ns.jobs.push_back(r);
+                    nf++;
+                }
             }
             // cap: queue/running first (max 4), then done takes to fill 6 rows
             std::vector<AceJobRow> q, d;
@@ -1305,6 +1357,7 @@ static void saveSettings() {
     iniSet(L"AceFreeIdle", g_aceFreeIdle);
     iniSet(L"AceOrch", g_aceOrch);
     iniSet(L"AceQueueOpen", g_aceQueueOpen ? 1 : 0);
+    iniSet(L"AceMax", g_aceMaximized ? 1 : 0);
     ace::writeIdlePolicy();
     if (g.hAce && IsWindow(g.hAce)) {
         RECT r; GetWindowRect(g.hAce, &r);
@@ -1415,6 +1468,7 @@ static void loadSettings() {
     g_aceFreeIdle = iniGet(L"AceFreeIdle", 0);
     g_aceOrch = iniGet(L"AceOrch", 1);
     g_aceQueueOpen = iniGet(L"AceQueueOpen", 1) != 0;
+    g_aceMaximized = iniGet(L"AceMax", 0) != 0;
     ace::writeIdlePolicy();
     if (g_aceTier < 0) g_aceTier = 0;
     if (g_aceTier > 1) g_aceTier = 1;
@@ -4323,7 +4377,8 @@ static std::wstring uniqueOutPath(const std::wstring& titleIn);  // defined belo
 static mj::Ptr cmdGen(const mj::Ptr& cmd) {
     auto job = mj::obj();
     static const char* passthru[] = { "caption", "lyrics", "title", "tier", "dit", "lm",
-                                      "keyscale", "vocal_language", "format", "offload", "quant" };
+                                      "keyscale", "vocal_language", "format", "offload", "quant",
+                                      "task_type", "src_audio", "reference_audio" };
     for (const char* k : passthru) {
         const mj::Ptr* v = cmd->find(k);
         if (v && (*v)->isStr()) job->set(k, mj::string((*v)->str));
@@ -4337,13 +4392,18 @@ static mj::Ptr cmdGen(const mj::Ptr& cmd) {
     if (cmd->find("seed"))         job->set("seed", mj::number(cmd->getN("seed", -1)));
     if (cmd->find("guidance"))     job->set("guidance_scale", mj::number(cmd->getN("guidance")));
     if (cmd->find("shift"))        job->set("shift", mj::number(cmd->getN("shift")));
+    if (cmd->find("audio_cover_strength")) job->set("audio_cover_strength", mj::number(cmd->getN("audio_cover_strength", 0.5)));
+    if (cmd->find("repainting_start"))     job->set("repainting_start", mj::number(cmd->getN("repainting_start", -1)));
+    if (cmd->find("repainting_end"))       job->set("repainting_end", mj::number(cmd->getN("repainting_end", -1)));
     // instrumental / lyrics-free needs the LM -> PY engine (C++ kernel is
     // DiT-only); mirrors the Studio's GENERATE routing.
     bool instr = false;
     if (cmd->find("instrumental")) instr = cmd->getB("instrumental");
     std::string lyricsS;
     if (cmd->find("lyrics")) lyricsS = cmd->getS("lyrics");
-    bool needsLm = instr || lyricsS.empty();
+    std::string srcS;
+    if (cmd->find("src_audio")) srcS = cmd->getS("src_audio");
+    bool needsLm = instr || lyricsS.empty() || !srcS.empty();
     std::wstring title;
     {
         const mj::Ptr* tv = cmd->find("title");
@@ -4732,21 +4792,33 @@ static void agentPoll() {
 // ---------------------------------------------------------------------
 struct AceRects {
     RECT tierFast, tierQual, think, instr, ramCache, freeIdle, orch, durBtn, offBtn, gen, folder;
-    RECT prog, statusLine, jobsLbl, modelsTxt, ledTxt, ledBox, xClose;
+    RECT prog, statusLine, jobsLbl, modelsTxt, ledTxt, ledBox, xClose, xMax;
     RECT engPy, engCpp, setupBtn;
     RECT wizStatus, wizNote, wizProg, wizFolder, wizFast, wizQual, wizCancel;
     RECT wizTitle, wizPyLbl, wizPyPath, wizOnnxLbl, wizOnnxPath, wizLocOnnx, wizDlOnnx;
-    RECT titleFrame, nowBar, nowArrow;
-    RECT row[6], rowAdd[6], rowPlay[6];
+    RECT titleFrame, framePrompt, frameLyric, nowBar, nowArrow;
+    RECT remixBtn, remixClr;
+    RECT row[6], rowAdd[6], rowPlay[6], rowLyr[6], rowPrm[6], rowSng[6];
 };
 
 static void aceRects(AceRects& R) {
-    R.xClose     = { S(446), S(4),   S(464), S(20) };
-    R.titleFrame = { S(6),   S(38),  S(458), S(56)  };   // TITLE (names the output file)
+    // right anchor RB (buttons) + content edge RW - both maximize-aware
+    int winW = S(ACEW);
+    if (g_aceMaximized && g.hAce && IsWindow(g.hAce)) {
+        RECT wr; GetWindowRect(g.hAce, &wr);
+        winW = wr.right - wr.left;
+    }
+    int RB = winW - S(6);
+    int RW = RB - S(6);
+    R.xMax       = { RB - S(50), S(4), RB - S(26), S(20) };
+    R.xClose     = { RB - S(18), S(4), RB,          S(20) };
+    R.titleFrame = { S(6),   S(38),  RW,  S(56)  };   // TITLE (names the output file)
+    R.framePrompt= { S(6),   S(118), RW,  S(164) };
+    R.frameLyric = { S(6),   S(174), RW,  S(226) };
     R.tierFast   = { S(8),   S(72),  S(120), S(106) };
     R.tierQual   = { S(126), S(72),  S(238), S(106) };
-    R.ledBox     = { S(244), S(72),  S(462), S(106) };
-    R.ledTxt     = { S(262), S(72),  S(456), S(106) };
+    R.ledBox     = { S(244), S(72),  RW,  S(106) };
+    R.ledTxt     = { S(262), S(72),  RW - S(6), S(106) };
     R.think      = { S(8),   S(240), S(118), S(258) };
     R.instr      = { S(124), S(240), S(252), S(258) };
     R.ramCache   = { S(8),   S(262), S(148), S(280) };
@@ -4754,18 +4826,20 @@ static void aceRects(AceRects& R) {
     R.orch       = { S(292), S(262), S(380), S(280) };
     R.durBtn     = { S(8),   S(284), S(112), S(302) };
     R.offBtn     = { S(118), S(284), S(234), S(302) };
+    R.remixBtn   = { S(240), S(284), S(330), S(302) };
+    R.remixClr   = { S(334), S(284), S(352), S(302) };
     R.gen        = { S(8),   S(306), S(300), S(336) };
     R.folder     = { S(306), S(306), S(384), S(336) };
     R.setupBtn   = { S(388), S(306), S(462), S(336) };
-    R.prog       = { S(8),   S(340), S(462), S(350) };
-    R.statusLine = { S(8),   S(344), S(462), S(356) };
-    R.nowBar     = { S(8),   S(360), S(462), S(392) };   // NOW: current generation, always clear
-    R.nowArrow   = { S(426), S(360), S(458), S(392) };   // dropdown toggle (queue detail)
+    R.prog       = { S(8),   S(340), RW,  S(350) };
+    R.statusLine = { S(8),   S(344), RW,  S(356) };
+    R.nowBar     = { S(8),   S(360), RW,  S(392) };   // NOW: current generation, always clear
+    R.nowArrow   = { RB - S(38), S(360), RB - S(6), S(392) };  // dropdown toggle (queue detail)
     R.jobsLbl    = R.nowBar;                             // compat alias
     int ey = g_aceQueueOpen ? S(484) : S(396);           // engine row rises when collapsed
     R.engPy      = { S(8),   ey,     S(58),  ey + S(18) };
     R.engCpp     = { S(62),  ey,     S(114), ey + S(18) };
-    R.modelsTxt  = { S(122), ey,     S(462), ey + S(18) };
+    R.modelsTxt  = { S(122), ey,     RW,     ey + S(18) };
     R.wizTitle   = { S(14),  S(34),  S(300), S(54)  };
     R.wizPyLbl   = { S(14),  S(66),  S(240), S(82)  };
     R.wizPyPath  = { S(14),  S(84),  S(456), S(100) };
@@ -4782,18 +4856,30 @@ static void aceRects(AceRects& R) {
     R.wizCancel  = { S(376), S(264), S(456), S(286) };
     for (int i = 0; i < 6; i++) {
         int y = S(396) + i * S(14);
-        R.row[i]     = { S(8),   y, S(398), y + S(13) };
-        R.rowAdd[i]  = { S(402), y, S(430), y + S(13) };
-        R.rowPlay[i] = { S(434), y, S(461), y + S(13) };
+        R.row[i]     = { S(8),        y, RB - S(216), y + S(13) };
+        R.rowAdd[i]  = { RB - S(212), y, RB - S(172), y + S(13) };
+        R.rowPlay[i] = { RB - S(169), y, RB - S(129), y + S(13) };
+        R.rowLyr[i]  = { RB - S(126), y, RB - S(86),  y + S(13) };
+        R.rowPrm[i]  = { RB - S(83),  y, RB - S(43),  y + S(13) };
+        R.rowSng[i]  = { RB - S(40),  y, RB,          y + S(13) };
     }
 }
 
 static HWND g_hAceCap = nullptr, g_hAceLrc = nullptr, g_hAceTitle = nullptr;
 
+static int aceEditRight() {   // right edge for the EDIT children (maximize-aware)
+    int rw = S(456);
+    if (g_aceMaximized && g.hAce && IsWindow(g.hAce)) {
+        RECT wr; GetWindowRect(g.hAce, &wr);
+        rw = (wr.right - wr.left) - S(14);
+    }
+    return rw;
+}
 static void acePlaceEdits() {
-    if (g_hAceTitle) MoveWindow(g_hAceTitle, S(8), S(40), S(448), S(14), TRUE);
-    if (g_hAceCap) MoveWindow(g_hAceCap, S(8), S(120), S(450), S(40), TRUE);
-    if (g_hAceLrc) MoveWindow(g_hAceLrc, S(8), S(176), S(450), S(46), TRUE);
+    int rw = aceEditRight();
+    if (g_hAceTitle) MoveWindow(g_hAceTitle, S(8), S(40), rw - S(8), S(14), TRUE);
+    if (g_hAceCap) MoveWindow(g_hAceCap, S(8), S(120), rw - S(8), S(40), TRUE);
+    if (g_hAceLrc) MoveWindow(g_hAceLrc, S(8), S(176), rw - S(8), S(46), TRUE);
 }
 
 // EDIT children composite OVER the parent paint — hide them while the modal
@@ -4828,6 +4914,9 @@ static const wchar_t* aceTipFor(int h) {
         ? L"HIDE DETAIL: collapse the queue + generated list (the NOW bar above still shows the current song)"
         : L"SHOW DETAIL: expand the full queue + generated-tracks list";
     case AH_XCLOSE: return L"Close the studio - reopen it with the ACE button on the player";
+    case AH_MAX:    return L"MAXIMIZE / RESTORE: the studio is fixed-size - normal window or maximized (no drag-resizing)";
+    case AH_REMIX:  return L"REMIX SOURCE: pick an audio file (or press SNG on a take) - the next GENERATE uses it as the base latent (cover, PY engine)";
+    case AH_REMIX_CLR: return L"CLEAR REMIX SOURCE: the next GENERATE goes back to plain text2music";
     case AH_RAMCACHE: return L"RAM CACHE: keep the engine models resident in system RAM - reloads are instant (first load happens in the background)";
     case AH_FREEIDLE: return L"FREE ON IDLE: release model memory when the queue is empty - frees VRAM/RAM for ComfyUI, LLMs and video jobs; the next generation reloads (fast with RAM CACHE on)";
     case AH_ORCH: return L"ORCHESTRATOR: publish the job queue + model memory state (ace\\orchestrator.json and /api/orch) so ComfyUI, LLM tools and video jobs can coordinate GPU usage - hold the queue or free VRAM on demand";
@@ -4839,9 +4928,12 @@ static const wchar_t* aceTipFor(int h) {
     case AH_WCANCEL:return L"Cancel the running download, or close this panel";
     default: break;
     }
-    if (h >= AH_ROW0 && h < AH_ADD0) return L"Take: select it (double-click adds it to the playlist)";
+    if (h >= AH_ROW0 && h < AH_ADD0) return L"Select: shows the file / state of this job (double-click adds it to the playlist)";
     if (h >= AH_ADD0 && h < AH_PLAY0) return L"ADD: push this take into the playlist";
     if (h >= AH_PLAY0 && h < AH_PLAY0 + 6) return L"PLAY: play this take now";
+    if (h >= AH_LYR0 && h < AH_PRM0) return L"REUSE LYRICS: copy this take's lyrics into the LYRICS box";
+    if (h >= AH_PRM0 && h < AH_SNG0) return L"REUSE PROMPT: copy this take's prompt into the PROMPT box";
+    if (h >= AH_SNG0 && h < AH_SNG0 + 6) return L"REUSE SONG: use this take as the REMIX SOURCE (base latent) for the next GENERATE";
     return nullptr;
 }
 
@@ -4988,8 +5080,8 @@ static void aceGenerate() {
     if (g_hAceTitle) GetWindowTextW(g_hAceTitle, ttl, 256);
     std::string caption = wtou8(cap), lyrics = wtou8(lrc);
     std::wstring title = ttl;
-    if (caption.empty() && lyrics.empty() && !g_aceInstr) {
-        aceNote("need a prompt, lyrics, or INSTRUMENTAL on");
+    if (caption.empty() && lyrics.empty() && !g_aceInstr && g_aceRemixSrc.empty()) {
+        aceNote("need a prompt, lyrics, INSTRUMENTAL, or a REMIX source");
         return;
     }
     auto job = mj::obj();
@@ -4997,6 +5089,11 @@ static void aceGenerate() {
     if (!caption.empty()) job->set("caption", mj::string(caption));
     if (!lyrics.empty()) job->set("lyrics", mj::string(lyrics));
     if (g_aceInstr) job->set("instrumental", mj::boolean(true));
+    if (!g_aceRemixSrc.empty()) {
+        job->set("src_audio", mj::string(wtou8(g_aceRemixSrc.c_str())));
+        job->set("task_type", mj::string("cover"));
+        job->set("audio_cover_strength", mj::number(0.5));
+    }
     job->set("tier", mj::string(g_aceTier ? "quality" : "fast"));
     job->set("thinking", mj::boolean(g_aceThink));
     job->set("offload", mj::string(wtou8(ACE_OFFS[g_aceOffIdx])));
@@ -5008,7 +5105,7 @@ static void aceGenerate() {
     // Instrumental / lyrics-free generation needs the LM for musical
     // structure — the C++ kernel is DiT-only (no LM glue yet), so route those
     // to the PY engine automatically instead of refusing.
-    bool needsLm = g_aceInstr || lyrics.empty();
+    bool needsLm = g_aceInstr || lyrics.empty() || !g_aceRemixSrc.empty();
     if (g_aceEngine == 1 && !needsLm) {
         if (!acecpp::available()) {
             aceNote("internal C++ engine: kernel not in this build yet "
@@ -5036,7 +5133,7 @@ static void aceGenerate() {
         return;
     }
     if (g_aceEngine == 1 && needsLm)
-        aceNote("instrumental / no lyrics -> PY engine (C++ kernel has no LM glue yet)");
+        aceNote("instrumental / no lyrics / remix -> PY engine (C++ kernel is DiT-only)");
     if (g_aceTier == 1 && aceQualitySetMissing()) {
         aceNote("quality models missing — press SETUP to download them");
         return;
@@ -5156,6 +5253,7 @@ static void aceWizQuality() {
 
 static int aceHitAt(const POINT& pt, const AceRects& R) {
     if (PtInRect(&R.xClose, pt)) return AH_XCLOSE;
+    if (PtInRect(&R.xMax, pt)) return AH_MAX;
     // the setup overlay swallows everything while it is up
     DlSnap ds = dlSnapshot();
     if (ds.active || g_aceMissing || g_aceWizForced) {
@@ -5176,6 +5274,8 @@ static int aceHitAt(const POINT& pt, const AceRects& R) {
     if (PtInRect(&R.orch, pt)) return AH_ORCH;
     if (PtInRect(&R.durBtn, pt)) return AH_DUR;
     if (PtInRect(&R.offBtn, pt)) return AH_OFF;
+    if (PtInRect(&R.remixBtn, pt)) return AH_REMIX;
+    if (!g_aceRemixSrc.empty() && PtInRect(&R.remixClr, pt)) return AH_REMIX_CLR;
     if (PtInRect(&R.gen, pt)) return AH_GEN;
     if (PtInRect(&R.folder, pt)) return AH_FOLDER;
     if (PtInRect(&R.engPy, pt)) return AH_ENGPY;
@@ -5184,6 +5284,9 @@ static int aceHitAt(const POINT& pt, const AceRects& R) {
     if (PtInRect(&R.nowArrow, pt)) return AH_QUEUE_TOGGLE;
     if (g_aceQueueOpen) {
         for (int i = 0; i < 6; i++) {
+            if (PtInRect(&R.rowSng[i], pt)) return AH_SNG0 + i;
+            if (PtInRect(&R.rowPrm[i], pt)) return AH_PRM0 + i;
+            if (PtInRect(&R.rowLyr[i], pt)) return AH_LYR0 + i;
             if (PtInRect(&R.rowAdd[i], pt)) return AH_ADD0 + i;
             if (PtInRect(&R.rowPlay[i], pt)) return AH_PLAY0 + i;
         }
@@ -5191,6 +5294,72 @@ static int aceHitAt(const POINT& pt, const AceRects& R) {
             if (PtInRect(&R.row[i], pt)) return AH_ROW0 + i;
     }
     return AH_NONE;
+}
+
+// Reuse actions on a done row: 0 = lyrics, 1 = prompt, 2 = song (remix source).
+static void aceTakeReuse(int row, int what) {
+    if (row < 0 || row >= (int)g_aceJobs.size()) return;
+    const AceJobRow& r = g_aceJobs[row];
+    if (!r.playable || r.file.empty()) return;
+    std::wstring nm = baseNameNoExt(r.file.c_str());
+    if (what == 0) {
+        if (r.lyrics.empty()) { aceNote("no lyrics saved for this take (older take)"); return; }
+        SetWindowTextW(g_hAceLrc, u8tow(r.lyrics.c_str()).c_str());
+        aceNote("lyrics copied from " + wtou8(nm.c_str()));
+    } else if (what == 1) {
+        if (r.prompt.empty()) { aceNote("no prompt saved for this take (older take)"); return; }
+        SetWindowTextW(g_hAceCap, u8tow(r.prompt.c_str()).c_str());
+        aceNote("prompt copied from " + wtou8(nm.c_str()));
+    } else {
+        g_aceRemixSrc = r.file;
+        aceNote("REMIX SOURCE: " + wtou8(nm.c_str()) + " - next GENERATE covers it (PY engine)");
+    }
+    InvalidateRect(g.hAce, nullptr, FALSE);
+}
+
+// Pick any audio file as the remix source (base latent for the next GENERATE).
+static void acePickRemixSrc() {
+    wchar_t file[1024] = L"";
+    OPENFILENAMEW ofn = { sizeof(ofn) };
+    ofn.hwndOwner = g.hAce;
+    ofn.lpstrFilter = L"Audio files\0*.wav;*.mp3;*.flac;*.ogg;*.m4a;*.aac\0All files\0*.*\0";
+    ofn.lpstrFile = file;
+    ofn.nMaxFile = 1024;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER;
+    if (GetOpenFileNameW(&ofn)) {
+        g_aceRemixSrc = file;
+        aceNote("REMIX SOURCE: " + wtou8(baseNameNoExt(g_aceRemixSrc).c_str()) +
+                " - next GENERATE covers it (PY engine)");
+        InvalidateRect(g.hAce, nullptr, FALSE);
+    }
+}
+
+// Maximize / restore - the studio is fixed-size: normal window OR maximized.
+static void aceSetMaximized(bool max) {
+    if (!g.hAce || !IsWindow(g.hAce)) return;
+    RECT wr; GetWindowRect(g.hAce, &wr);
+    if (max) {
+        if ((g_aceNormalRect.right - g_aceNormalRect.left) < S(100)) g_aceNormalRect = wr;
+        MONITORINFO mi; mi.cbSize = sizeof(mi);
+        auto m = MonitorFromWindow(g.hAce, MONITOR_DEFAULTTONEAREST);
+        if (m && GetMonitorInfoW(m, &mi))
+            SetWindowPos(g.hAce, HWND_TOP, mi.rcWork.left, mi.rcWork.top,
+                         mi.rcWork.right - mi.rcWork.left, mi.rcWork.bottom - mi.rcWork.top,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+    } else {
+        RECT nr = g_aceNormalRect;
+        if ((nr.right - nr.left) < S(100) || (nr.bottom - nr.top) < S(100)) {
+            nr.left = g.aceX; nr.top = g.aceY;
+            nr.right = nr.left + S(ACEW); nr.bottom = nr.top + S(aceH());
+        }
+        SetWindowPos(g.hAce, nullptr, nr.left, nr.top, S(ACEW), S(aceH()),
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    g_aceMaximized = max;
+    saveSettings();
+    acePlaceEdits();
+    dockFollowAll();
+    InvalidateRect(g.hAce, nullptr, FALSE);
 }
 
 static void aceClick(int h) {
@@ -5215,7 +5384,7 @@ static void aceClick(int h) {
     case AH_QUEUE_TOGGLE:
         g_aceQueueOpen = !g_aceQueueOpen;
         saveSettings();
-        if (g.hAce && IsWindow(g.hAce)) {
+        if (!g_aceMaximized && g.hAce && IsWindow(g.hAce)) {
             RECT wr; GetWindowRect(g.hAce, &wr);
             int nh = S(aceH()), nw = wr.right - wr.left, nt = wr.top;
             int sh = GetSystemMetrics(SM_CYSCREEN);
@@ -5225,6 +5394,12 @@ static void aceClick(int h) {
             acePlaceEdits();
             dockFollowAll();
         }
+        break;
+    case AH_MAX: aceSetMaximized(!g_aceMaximized); break;
+    case AH_REMIX: acePickRemixSrc(); break;
+    case AH_REMIX_CLR:
+        g_aceRemixSrc.clear();
+        aceNote("remix source cleared - next GENERATE is plain text2music");
         break;
     case AH_XCLOSE: toggleStudio(); break;
     case AH_RAMCACHE:
@@ -5274,9 +5449,25 @@ static void aceClick(int h) {
         else g_aceWizForced = false;
         break;
     default:
-        if (h >= AH_ROW0 && h < AH_ADD0) { g_aceSel = h - AH_ROW0; break; }
+        if (h >= AH_ROW0 && h < AH_ADD0) {
+            g_aceSel = h - AH_ROW0;
+            if (g_aceSel >= 0 && g_aceSel < (int)g_aceJobs.size()) {
+                const AceJobRow& r = g_aceJobs[g_aceSel];
+                if (!r.file.empty()) {
+                    aceNote("file: " + wtou8(r.file.c_str()));
+                } else {
+                    std::string e = r.text;
+                    if (e.size() > 120) e = e.substr(0, 117) + "...";
+                    aceNote(r.state + "  -  " + e + "  -  id " + r.id);
+                }
+            }
+            break;
+        }
         if (h >= AH_ADD0 && h < AH_PLAY0) { aceTakeAdd(h - AH_ADD0, false); break; }
         if (h >= AH_PLAY0 && h < AH_PLAY0 + 6) { aceTakeAdd(h - AH_PLAY0, true); break; }
+        if (h >= AH_LYR0 && h < AH_PRM0) { aceTakeReuse(h - AH_LYR0, 0); break; }
+        if (h >= AH_PRM0 && h < AH_SNG0) { aceTakeReuse(h - AH_PRM0, 1); break; }
+        if (h >= AH_SNG0 && h < AH_SNG0 + 6) { aceTakeReuse(h - AH_SNG0, 2); break; }
     }
     aceUpdateChrome(g.hAce);
     InvalidateRect(g.hAce, nullptr, FALSE);
@@ -5356,10 +5547,17 @@ static void acePaintAll(HDC dc) {
                   DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT);
         SelectObject(dc, g.fTiny);
         SetTextColor(dc, theme::TEXT_DIM);
-        RECT st = { cw - S(240), 0, cw - S(28), hh };
+        RECT st = { cw - S(240), 0, cw - S(64), hh };
         DrawTextW(dc, L"neural music generation", -1, &st,
                   DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
         SelectObject(dc, fo);
+        RECT mb = R.xMax;
+        if (g_aceHov == AH_MAX) fillR(dc, mb, theme::RED_DIM);
+        SetBkMode(dc, TRANSPARENT);
+        fo = (HFONT)SelectObject(dc, g.fSmall);
+        SetTextColor(dc, g_aceHov == AH_MAX ? theme::WHITE : theme::TEXT_DIM);
+        DrawTextW(dc, g_aceMaximized ? L"RES" : L"MAX", -1, &mb,
+                  DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_CENTER);
         RECT xb = R.xClose;
         if (g_aceHov == AH_XCLOSE) fillR(dc, xb, theme::RED_DIM);
         SetBkMode(dc, TRANSPARENT);
@@ -5414,11 +5612,9 @@ static void acePaintAll(HDC dc) {
 
     // ---- PROMPT / LYRICS (EDIT children; frames drawn here) ----
     sectionLabel(dc, { S(8), S(110), S(200), S(120) }, L"PROMPT", cw);
-    RECT f1 = { S(6), S(118), S(458), S(164) };
-    FrameRect(dc, &f1, brushFor(theme::RED_DIM));
+    FrameRect(dc, &R.framePrompt, brushFor(theme::RED_DIM));
     sectionLabel(dc, { S(8), S(166), S(340), S(176) }, L"LYRICS  (empty = auto)", cw);
-    RECT f2 = { S(6), S(174), S(458), S(226) };
-    FrameRect(dc, &f2, brushFor(theme::RED_DIM));
+    FrameRect(dc, &R.frameLyric, brushFor(theme::RED_DIM));
 
     // ---- OPTIONS ----
     sectionLabel(dc, { S(8), S(228), S(200), S(238) }, L"OPTIONS", cw);
@@ -5433,6 +5629,11 @@ static void acePaintAll(HDC dc) {
         aceBtn(dc, R.durBtn, b, g_aceHov == AH_DUR, false, false, g.fTiny, theme::TEXT);
         swprintf(b, 64, L"OFFLOAD: %s", ACE_OFFS[g_aceOffIdx]);
         aceBtn(dc, R.offBtn, b, g_aceHov == AH_OFF, false, false, g.fTiny, theme::TEXT);
+        aceBtn(dc, R.remixBtn, g_aceRemixSrc.empty() ? L"REMIX…" : L"♪ REMIX",
+               g_aceHov == AH_REMIX, false, !g_aceRemixSrc.empty(), g.fTiny,
+               g_aceRemixSrc.empty() ? theme::TEXT_DIM : theme::EMBER);
+        if (!g_aceRemixSrc.empty())
+            aceBtn(dc, R.remixClr, L"✕", g_aceHov == AH_REMIX_CLR, false, false, g.fTiny, theme::TEXT_DIM);
     }
 
     // ---- GENERATE row ----
@@ -5449,7 +5650,7 @@ static void acePaintAll(HDC dc) {
         SetBkMode(dc, TRANSPARENT);
         HFONT fo4 = (HFONT)SelectObject(dc, g.fUi);
         SetTextColor(dc, genActive ? theme::WHITE : theme::EMBER);
-        DrawTextW(dc, L"GENERATE", -1, &gr,
+        DrawTextW(dc, g_aceRemixSrc.empty() ? L"GENERATE" : L"GENERATE (REMIX)", -1, &gr,
                   DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_CENTER);
         SelectObject(dc, fo4);
     }
@@ -5519,7 +5720,15 @@ static void acePaintAll(HDC dc) {
             state = L"ERROR"; glyph = L'\u2715'; scol = theme::RED_HI;
             title = g_aceSt.desc.empty() ? L"last run failed" : u8tow(g_aceSt.desc.c_str());
         } else {
+            const AceJobRow* fr = nullptr;
+            for (const auto& r : g_aceJobs)
+                if (r.state == "failed" || r.state == "error") { fr = &r; break; }
+            if (fr) {
+                state = L"FAILED"; glyph = L'✕'; scol = theme::RED_HI;
+                title = u8tow(fr->text.c_str());
+            } else {
             state = L"IDLE"; title = L"ready \u2014 queue a song with GENERATE";
+            }
         }
         bool active = (state != L"IDLE");
         RECT nb = R.nowBar;
@@ -5568,14 +5777,14 @@ static void acePaintAll(HDC dc) {
         std::wstring line;
         COLORREF col = theme::TEXT_DIM;
         if (r.state == "generating") {
-            wchar_t b[8];
-            swprintf(b, 8, L"  %d%%", r.pct);
-            line = L"\u25b8 " + u8tow(r.text.c_str()) + b;
+            wchar_t b[24];
+            swprintf(b, 24, L"GENERATING %d%%", r.pct);
+            line = std::wstring(L"▸ ") + b + L"  ·  " + u8tow(r.text.c_str());
             col = theme::LED_TXT;
         } else if (r.state == "queued") {
-            line = L"\u2022 " + u8tow(r.text.c_str());
-        } else if (r.state == "error") {
-            line = L"\u2715 " + u8tow(r.text.c_str());
+            line = L"• QUEUED  ·  " + u8tow(r.text.c_str());
+        } else if (r.state == "failed" || r.state == "error") {
+            line = L"✕ FAILED  ·  " + u8tow(r.text.c_str());
             col = theme::RED_HI;
         } else {
             line = u8tow(r.text.c_str());
@@ -5587,10 +5796,14 @@ static void acePaintAll(HDC dc) {
         DrawTextW(dc, line.c_str(), -1, &tr3,
                   DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
         if (r.playable) {
-            aceBtn(dc, R.rowAdd[i], L"ADD", g_aceHov == AH_ADD0 + i, false, false, g.fTiny,
-                   i == g_aceSel ? theme::TEXT : theme::TEXT_DIM);
-            aceBtn(dc, R.rowPlay[i], L"PLAY", g_aceHov == AH_PLAY0 + i, false, false, g.fTiny,
-                   i == g_aceSel ? theme::TEXT : theme::TEXT_DIM);
+            COLORREF bc = i == g_aceSel ? theme::TEXT : theme::TEXT_DIM;
+            bool isSrc = !g_aceRemixSrc.empty() && r.file == g_aceRemixSrc;
+            aceBtn(dc, R.rowAdd[i],  L"ADD",  g_aceHov == AH_ADD0 + i,  false, false, g.fTiny, bc);
+            aceBtn(dc, R.rowPlay[i], L"PLAY", g_aceHov == AH_PLAY0 + i, false, false, g.fTiny, bc);
+            aceBtn(dc, R.rowLyr[i],  L"LYR",  g_aceHov == AH_LYR0 + i,  false, false, g.fTiny, bc);
+            aceBtn(dc, R.rowPrm[i],  L"PRM",  g_aceHov == AH_PRM0 + i,  false, false, g.fTiny, bc);
+            aceBtn(dc, R.rowSng[i],  L"SNG",  g_aceHov == AH_SNG0 + i,  false, isSrc, g.fTiny,
+                   isSrc ? theme::EMBER : bc);
         }
     }
 
@@ -5853,6 +6066,10 @@ static LRESULT CALLBACK AceProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_NCHITTEST: {
         POINT sp = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
         RECT wr; GetWindowRect(hwnd, &wr);
+        // header buttons live inside the drag strip - they must win
+        POINT cl = { sp.x - wr.left, sp.y - wr.top };
+        AceRects R; aceRects(R);
+        if (PtInRect(&R.xClose, cl) || PtInRect(&R.xMax, cl)) return HTCLIENT;
         if (sp.y >= wr.top && sp.y < wr.top + S(16) && sp.x >= wr.left && sp.x < wr.right)
             return HTCAPTION;
         return HTCLIENT;
@@ -5901,6 +6118,7 @@ static void toggleStudio() {
             acePollStart();   // background state poller — J: I/O never touches the UI thread
             SetWindowPos(g.hAce, nullptr, g.aceX, g.aceY, S(ACEW), S(aceH()), SWP_NOZORDER | SWP_NOACTIVATE);
             ShowWindow(g.hAce, SW_SHOW);
+            if (g_aceMaximized) aceSetMaximized(true);
             SetTimer(g.hAce, 1, 500, nullptr);
             if (g_aceEngine == 0) ace::startWorker(nullptr);  // warm the worker (python mode)
         } else {

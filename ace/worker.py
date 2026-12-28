@@ -325,13 +325,32 @@ def main():
     P_FIELDS = {f.name for f in dataclasses.fields(GenerationParams)}
     C_FIELDS = {f.name for f in dataclasses.fields(GenerationConfig)}
 
+    # Tasks that condition directly on provided audio — the pipeline skips the
+    # LM for these (DIRECT_CONDITIONING_TASKS), so we don't load it either.
+    DIRECT_TASKS = {"cover", "cover-nofsq", "repaint", "extract", "complete", "lego"}
+
     def build_params_cfg(job, tdef):
         pk = {}
         for k in ("caption", "lyrics", "instrumental", "bpm", "keyscale", "timesignature",
                   "vocal_language", "duration", "seed", "thinking", "shift",
-                  "guidance_scale", "use_adg", "lm_temperature", "lm_top_k", "lm_top_p"):
+                  "guidance_scale", "use_adg", "lm_temperature", "lm_top_k", "lm_top_p",
+                  "task_type", "src_audio", "reference_audio", "audio_cover_strength",
+                  "repainting_start", "repainting_end"):
             if k in job:
                 pk[k] = job[k]
+        # ACE-Step's real instrumental mechanism: the lyrics marker
+        # "[Instrumental]" (official flow: lyrics = req.lyrics if not
+        # is_instrumental else "[Instrumental]"). The params.instrumental
+        # boolean alone is IGNORED by generate_music - without the marker the
+        # LM writes (and sings) real lyrics.
+        if job.get("instrumental"):
+            pk["lyrics"] = "[Instrumental]"
+            pk["instrumental"] = True
+        # Spec range is 10..600 s; the DiT graphs are verified from T=250
+        # (= 10 s at 25 Hz). Clamp shorter requests instead of failing late.
+        d = pk.get("duration")
+        if d is not None and 0 <= float(d) < 10:
+            pk["duration"] = 10.0
         if "steps" in job:
             pk["inference_steps"] = job["steps"]
         elif "inference_steps" in job:
@@ -372,6 +391,8 @@ def main():
         dit_name = str(job.get("dit") or tdef["dit"])
         lm_name = str(job.get("lm") or tdef["lm"])
         thinking = bool(job.get("thinking", True))
+        task_type = str(job.get("task_type") or "text2music")
+        direct_task = task_type in DIRECT_TASKS   # audio-conditioned: pipeline skips the LM
         off = str(job.get("offload", "auto")).lower()
         offload = auto_offload if off == "auto" else (off == "on")
         dit_offload = bool(job["dit_offload"]) if "dit_offload" in job else auto_dit_offload
@@ -384,7 +405,7 @@ def main():
                 state="waiting_gpu",
                 desc=f"GPU held by {peer or 'peer app'} - waiting our turn"))
             ensure_dit(dit_name, offload, dit_offload, quant)
-            if thinking:
+            if thinking and not direct_task:
                 # LM residency: quality tier on small cards offloads the LM too —
                 # unless the DiT is already RAM-resident (VRAM is then free for it)
                 lm_offload = (tier == "quality" and vram["gb"] < 20 and not auto_dit_offload)
@@ -413,8 +434,15 @@ def main():
                     "id": jid, "ok": True, "files": files, "seeds": seeds,
                     "bpm": meta.get("bpm"), "duration": meta.get("duration"),
                     "keyscale": meta.get("keyscale"), "tier": tier,
-                    "dit": dit_name, "lm": lm_name if thinking else None,
-                    "secs": round(secs, 1)})
+                    "dit": dit_name,
+                    "lm": lm_name if (thinking and not direct_task) else None,
+                    "secs": round(secs, 1),
+                    "title": str(job.get("title") or ""),
+                    "caption": str(job.get("caption") or ""),
+                    "lyrics": str(getattr(params, "lyrics", "") or ""),
+                    "instrumental": bool(job.get("instrumental")),
+                    "task_type": task_type,
+                    "src_audio": str(job.get("src_audio") or "")})
                 try:
                     job_path.unlink()
                 except OSError:

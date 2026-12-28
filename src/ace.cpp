@@ -65,6 +65,8 @@ void takeFromJson(const mj::Ptr& v, const std::wstring& fallbackId, std::vector<
     double dur = v->getN("duration"), secs = v->getN("secs");
     std::string ks = v->getS("keyscale"), tier = v->getS("tier");
     std::string dit = v->getS("dit"), lm = v->getS("lm");
+    std::string cap = v->getS("caption"), lyr = v->getS("lyrics"), ttl = v->getS("title");
+    bool instr = v->getB("instrumental", false);
     auto& files = (*filesP)->arr;
     for (size_t i = 0; i < files.size(); i++) {
         if (!files[i] || !files[i]->isStr()) continue;
@@ -75,6 +77,7 @@ void takeFromJson(const mj::Ptr& v, const std::wstring& fallbackId, std::vector<
             t.seed = (long long)(*seedsP)->arr[i]->num;
         t.bpm = bpm; t.duration = dur; t.secs = secs;
         t.keyscale = ks; t.tier = tier; t.dit = dit; t.lm = lm;
+        t.prompt = cap; t.lyrics = lyr; t.instrumental = instr; t.title = ttl;
         out->push_back(t);
     }
 }

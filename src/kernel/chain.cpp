@@ -495,6 +495,17 @@ bool runChain(const ChainParams& p, const std::wstring& outWav, std::wstring* er
     std::vector<int64_t> encShape = condRes[0].shape;
     if (encShape.size() != 3) { if (err) *err = L"condition: unexpected rank"; return false; }
     int64_t encL = encShape[1];
+    // Empirical model constraint (holds for BOTH exported DiT graphs): the
+    // packed condition sequence must fit in half the audio frames - longer
+    // condition lengths crash cross_attn with an ORT broadcast error (e.g.
+    // "125 by 401"). Reject early with an actionable message instead.
+    //   tokens <= T/2   <=>   duration >= 2*tokens/25 s
+    if (encL > T / 2) {
+        if (err) *err = L"conditioning too long for this duration: " + std::to_wstring((long)encL) +
+            L" condition tokens need >= " + std::to_wstring((long)(encL * 2 / 25) + 1) +
+            L" s of audio (rule: tokens <= T/2, T = duration*25). Shorten the lyrics/prompt or raise DUR.";
+        return false;
+    }
     dumpF32(L"trace_ench.bin", encH.data(), encH.size());
 
     // ---- 5. context latents [T,128] = [silence prefix | ones] ------------------
