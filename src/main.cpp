@@ -4272,7 +4272,14 @@ static mj::Ptr cmdGen(const mj::Ptr& cmd) {
     if (cmd->find("seed"))         job->set("seed", mj::number(cmd->getN("seed", -1)));
     if (cmd->find("guidance"))     job->set("guidance_scale", mj::number(cmd->getN("guidance")));
     if (cmd->find("shift"))        job->set("shift", mj::number(cmd->getN("shift")));
-    if (g_aceEngine == 1) {
+    // instrumental / lyrics-free needs the LM -> PY engine (C++ kernel is
+    // DiT-only); mirrors the Studio's GENERATE routing.
+    bool instr = false;
+    if (cmd->find("instrumental")) instr = cmd->getB("instrumental");
+    std::string lyricsS;
+    if (cmd->find("lyrics")) lyricsS = cmd->getS("lyrics");
+    bool needsLm = instr || lyricsS.empty();
+    if (g_aceEngine == 1 && !needsLm) {
         // internal C++ engine: same routing as the Studio's GENERATE button,
         // so external apps (orchestrator, web, agent) get the selected engine
         if (!acecpp::available()) return errR("internal engine unavailable (kernel or ONNX files missing)");
@@ -4884,7 +4891,11 @@ static void aceGenerate() {
         if (swscanf(ACE_DURS[g_aceDurIdx], L"%lf", &d) == 1 && d > 0)
             job->set("duration", mj::number(d));
     }
-    if (g_aceEngine == 1) {
+    // Instrumental / lyrics-free generation needs the LM for musical
+    // structure — the C++ kernel is DiT-only (no LM glue yet), so route those
+    // to the PY engine automatically instead of refusing.
+    bool needsLm = g_aceInstr || lyrics.empty();
+    if (g_aceEngine == 1 && !needsLm) {
         if (!acecpp::available()) {
             aceNote("internal C++ engine: kernel not in this build yet "
                     "(switch to PY, or wait for the ONNX backend)");
@@ -4902,6 +4913,8 @@ static void aceGenerate() {
         InvalidateRect(g.hAce, nullptr, FALSE);
         return;
     }
+    if (g_aceEngine == 1 && needsLm)
+        aceNote("instrumental / no lyrics -> PY engine (C++ kernel has no LM glue yet)");
     if (g_aceTier == 1 && aceQualitySetMissing()) {
         aceNote("quality models missing — press SETUP to download them");
         return;
