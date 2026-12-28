@@ -307,14 +307,15 @@ bool queueGenerate(const mj::Ptr& params, const std::wstring& outPath, std::stri
     std::string language = params ? params->getS("vocal_language", "unknown") : "unknown";
     if (language.empty()) language = "unknown";
     // duration: -1/absent = auto (10 s default, matching the PY worker's
-    // fallback); clamp to the kernel's supported 5..16 s range.
+    // fallback); clamp to ACE-Step's supported 5..600 s range (Studio's DUR
+    // control offers up to 300). Longer = proportionally slower on CPU.
     int durSec = 10;
     if (params && params->find("duration")) {
         double d = params->getN("duration", -1);
         if (d > 0) durSec = (int)(d + 0.5);
     }
     if (durSec < 5) durSec = 5;
-    if (durSec > 16) durSec = 16;
+    if (durSec > 600) durSec = 600;
     QJob j;
     j.id = w2aL(idW.c_str());
     j.caption = caption.empty() ? j.id : caption;
