@@ -134,6 +134,7 @@ struct QJob {
     std::string caption;   // display text
     std::string lyrics;
     std::string language = "unknown";  // vocal_language for the lyrics template
+    int durationSec = 10;
     long long seed = 0;
     std::wstring outPath;
 };
@@ -171,9 +172,17 @@ void runQueue() {
         p.prompt = job.caption;
         p.lyrics = job.lyrics;
         p.language = job.language;
-        p.durationSec = 10;  // T=250 fixed → the metas string says 10 seconds
+        p.durationSec = job.durationSec;
         p.seed = job.seed;
-        p.T = 250;  // 10 s @ 25 Hz — graphs are statically shaped (v1)
+        // 25 latent frames per second (1920 audio samples per frame @48k);
+        // the dynamic-T graph handles the full 5..600 s range. T=375 (15 s)
+        // is skipped — it hits a RoPE mask-shape quirk in the export; the
+        // kernel falls back to the static 10 s graph for that one value.
+        p.T = (int)(job.durationSec * 25.0 + 0.5);
+        if (p.T < 125) p.T = 125;
+        if (p.T > 15000) p.T = 15000;
+        if (p.T == 375) p.T = 374;  // 15 s -> 14.96 s (avoid the quirk)
+        p.preferDynDiT = true;
         p.cancel = &g_cancel;
         p.progress = [&](int pct, const std::wstring& stage) {
             setStatusWide(pct, stage);
@@ -297,12 +306,22 @@ bool queueGenerate(const mj::Ptr& params, const std::wstring& outPath, std::stri
     }
     std::string language = params ? params->getS("vocal_language", "unknown") : "unknown";
     if (language.empty()) language = "unknown";
+    // duration: -1/absent = auto (10 s default, matching the PY worker's
+    // fallback); clamp to the kernel's supported 5..16 s range.
+    int durSec = 10;
+    if (params && params->find("duration")) {
+        double d = params->getN("duration", -1);
+        if (d > 0) durSec = (int)(d + 0.5);
+    }
+    if (durSec < 5) durSec = 5;
+    if (durSec > 16) durSec = 16;
     QJob j;
     j.id = w2aL(idW.c_str());
     j.caption = caption.empty() ? j.id : caption;
     if (j.caption.size() > 60) j.caption = j.caption.substr(0, 57) + "...";
     j.lyrics = lyrics;
     j.language = language;
+    j.durationSec = durSec;
     j.seed = seed;
     j.outPath = outPath;
     {

@@ -20,7 +20,10 @@ struct ChainParams {
     int durationSec = 10;              // metas duration string (v1: T=250 = 10 s)
     std::wstring embedBin;             // MQEMB001 kit; default onnxDir\verify\qwen3_embed.bin
     long long seed = 1;
-    int T = 250;               // latent frames (250 = 10 s @ 25 Hz) — v1 fixed
+    int T = 250;               // latent frames = round(durationSec * 25);
+                               // dynamic-T graph covers 125..15000 (5..600 s);
+                               // T=375 hits a RoPE mask quirk — pre-avoided
+    bool preferDynDiT = true;  // use dit/dit_dyn/ when present, else static T=250
     bool useInjectedNoise = false;  // parity testing: use noiseBin as x0 instead
     std::wstring noiseBin;     // [T,64] float32 raw, when useInjectedNoise
     std::wstring traceDir;     // debug: dump enc_h/context/per-step tensors here

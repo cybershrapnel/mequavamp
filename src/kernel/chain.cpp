@@ -221,8 +221,9 @@ static void dcwApply(std::vector<float>& x, const std::vector<float>& y, float t
 // for the process lifetime: the first generation pays the load, later ones
 // run in ~7 s. Reloads if the onnxDir changes.
 struct SessionCache {
-    OrtSession qwen, cond, dit, vae;
+    OrtSession qwen, cond, dit, ditDyn, vae;
     bool ok = false;
+    bool ditDynLoaded = false;  // dynamic-T graph present (optional upgrade)
     std::wstring dir;
 };
 SessionCache& sessCache() { static SessionCache c; return c; }
@@ -260,6 +261,16 @@ bool loadSessionsLocked(const std::wstring& onnxDir, std::string* oerr) {
         !loadOne(&sc.cond, L"\\encoders\\condition_encoder_int8.onnx", "condition int8"))
         return false;
     if (!loadOne(&sc.dit, L"\\dit\\fp32\\dit_step.onnx", "dit")) return false;
+    // Dynamic-T DiT (optional upgrade): enables arbitrary durations instead of
+    // the static 10 s. Re-exported from the same turbo checkpoint with
+    // dynamic axes (dit/dit_dyn/dit_step.onnx; verified rel 2e-6 vs the real
+    // pipeline at T=250, all T 125..400 run). Absent => fall back to T=250.
+    sc.ditDynLoaded = false;
+    {
+        std::string e2;
+        if (sc.ditDyn.load(onnxDir + L"\\dit\\dit_dyn\\dit_step.onnx", 0, &e2))
+            sc.ditDynLoaded = true;  // load failure is non-fatal
+    }
     if (!loadOne(&sc.vae, L"\\vae\\vae_decoder.onnx", "vae")) return false;
     sc.dir = onnxDir;
     sc.ok = true;
@@ -278,6 +289,8 @@ void releaseSessionsLocked() {
     // destroy in reverse load order; each dtor frees its weights
     sc.vae.~OrtSession(); new (&sc.vae) OrtSession();
     sc.dit.~OrtSession(); new (&sc.dit) OrtSession();
+    sc.ditDyn.~OrtSession(); new (&sc.ditDyn) OrtSession();
+    sc.ditDynLoaded = false;
     sc.cond.~OrtSession(); new (&sc.cond) OrtSession();
     sc.qwen.~OrtSession(); new (&sc.qwen) OrtSession();
     sc.ok = false;
@@ -327,6 +340,8 @@ bool chainReady(const std::wstring& onnxDir, const std::wstring& silenceBin,
         if (why) *why = L"missing condition encoder (fp32 or int8)";
         return false;
     }
+    // dit/dit_dyn/ (dynamic-T graph) is OPTIONAL: without it the kernel just
+    // stays at the static T=250 (10 s). No readiness failure for it.
     return true;
 }
 
@@ -377,8 +392,12 @@ bool runChain(const ChainParams& p, const std::wstring& outWav, std::wstring* er
     }
     OrtSession& qwen = sc.qwen;
     OrtSession& cond = sc.cond;
-    OrtSession& dit = sc.dit;
     OrtSession& vae = sc.vae;
+    // Dynamic-T graph when available AND the duration isn't the static one;
+    // T=375 is excluded (RoPE mask-shape quirk in the export; acecpp.cpp
+    // pre-avoids it by using T=374 for 15 s).
+    OrtSession& dit = (p.preferDynDiT && sc.ditDynLoaded && p.T != 250 && p.T != 375)
+                      ? sc.ditDyn : sc.dit;
 
     // ---- 3. text embeddings -------------------------------------------------
     prog(6, L"embed text");
@@ -479,6 +498,7 @@ bool runChain(const ChainParams& p, const std::wstring& outWav, std::wstring* er
     dumpF32(L"trace_ench.bin", encH.data(), encH.size());
 
     // ---- 5. context latents [T,128] = [silence prefix | ones] ------------------
+    if (T < 125 || T > 15000) { if (err) *err = L"T out of supported range (125..15000)"; return false; }
     if (T > sk.frames) { if (err) *err = L"T exceeds silence kit frames"; return false; }
     std::vector<float> ctx((size_t)T * 128);
     for (int f = 0; f < T; f++) {
