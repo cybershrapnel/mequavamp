@@ -259,7 +259,11 @@ bool downloadComponent(const std::wstring& modelsDir, const std::wstring& compon
                        const std::wstring& repo, const std::wstring& repoSubdir,
                        const std::vector<std::wstring>& fallbackFiles,
                        ProgressFn progress, HANDLE cancel, std::wstring* err) {
-    std::wstring dir = modelsDir + L"\\" + component;
+    // Flat layout: an EMPTY component name puts the files directly under
+    // modelsDir (the ONNX internal-engine set must land at the onnx-community
+    // root — the kernel reads dit/, encoders/, vae/ straight from there, not
+    // from a component-named subfolder).
+    std::wstring dir = component.empty() ? modelsDir : (modelsDir + L"\\" + component);
     CreateDirectoryW(modelsDir.c_str(), nullptr);
     CreateDirectoryW(dir.c_str(), nullptr);
 

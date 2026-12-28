@@ -241,6 +241,18 @@ std::atomic<bool> g_availCached{false};
 
 }  // namespace
 
+// ---------------------------------------------------------------- model folders
+std::wstring onnxDirPath() { return onnxDir(); }
+
+void setOnnxDir(const std::wstring& dir) {
+    WritePrivateProfileStringW(L"Main", L"AceOnnx", dir.c_str(), iniDir().c_str());
+}
+
+bool onnxReady(std::wstring* why) {
+    std::wstring d = onnxDir();
+    return kernel::chainReady(d, d + L"\\verify\\silence_ref.bin", why);
+}
+
 // ------------------------------------------------------------------- API
 Status status() {
     Status s;

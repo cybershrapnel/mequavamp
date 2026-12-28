@@ -62,4 +62,9 @@ bool releaseNow();         // FREE: drop sessions — only when the queue is emp
 void setHold(bool hold);   // pause/resume queue processing
 bool held();
 
+// ---- model folder management (Studio setup UI + agent) ----
+std::wstring onnxDirPath();                 // ONNX model root (ini AceOnnx)
+void setOnnxDir(const std::wstring& dir);   // persist ini AceOnnx
+bool onnxReady(std::wstring* why);          // C++ engine ONNX set complete? why = first missing piece
+
 }  // namespace acecpp

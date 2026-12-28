@@ -167,6 +167,7 @@ static int btnBarH() { return LIST_BTN_H * g_uiScale; }
 enum { AH_NONE = 0, AH_TF, AH_TQ, AH_THINK, AH_INSTR, AH_DUR, AH_OFF, AH_GEN,
        AH_FOLDER, AH_ROW0, AH_ADD0 = AH_ROW0 + 6, AH_PLAY0 = AH_ROW0 + 12,
        AH_ENGPY = AH_PLAY0 + 6, AH_ENGCPP, AH_SETUP, AH_WFOLDER, AH_WFAST, AH_WQUAL, AH_WCANCEL,
+       AH_WLOC_ONNX, AH_WDL_ONNX,
        AH_XCLOSE, AH_RAMCACHE, AH_FREEIDLE, AH_ORCH };
 static int g_aceTier = 0;          // 0 = fast (2B turbo), 1 = quality (4B XL turbo)
 static bool g_aceThink = true;     // use the 5Hz LM (richer results, slower)
@@ -186,6 +187,8 @@ static DWORD g_aceNoteUntil = 0;
 static const wchar_t* ACE_DURS[] = { L"AUTO", L"15", L"30", L"60", L"120", L"300" };
 static const wchar_t* ACE_OFFS[] = { L"AUTO", L"ON", L"OFF" };
 static std::vector<std::wstring> g_aceMissingNames;  // cached by the poller — paint never touches disk
+static std::wstring g_aceOnnxReport;                 // cached by the poller (C++ engine readiness)
+static std::wstring g_aceOnnxDir;                    // cached by the poller (C++ ONNX folder)
 static std::wstring g_aceModelsDir;                  // cached by the poller
 static int g_aceEngine = 0;         // 0 = python worker, 1 = internal C++ engine
 static bool g_aceWizForced = false; // user opened the setup overlay manually
@@ -272,6 +275,8 @@ struct AcePollState {
     bool missing = false;
     std::vector<std::wstring> missingNames;
     std::wstring modelsDir;
+    std::wstring onnxDir;          // cached C++ ONNX folder (path has a disk stat)
+    std::wstring onnxReport;       // C++ engine readiness ("ready"/"not installed")
     std::vector<AceJobRow> jobs;   // merged queue + running + done view
 };
 static AcePollState g_aps;
@@ -300,6 +305,11 @@ static DWORD WINAPI acePollFn(LPVOID pv) {
                     ns.missing = true;
                     ns.missingNames.push_back(c.name);
                 }
+            // C++ engine ONNX folder + readiness — disk stats stay OFF the UI thread.
+            ns.onnxDir = acecpp::onnxDirPath();
+            std::wstring why;
+            ns.onnxReport = acecpp::onnxReady(&why) ? std::wstring(L"ready")
+                                                    : std::wstring(L"not installed");
         }
         // ---- merged job view: engine queue + running + done ----
         {
@@ -444,7 +454,17 @@ static DWORD WINAPI dlThreadFn(LPVOID pv) {
     for (auto& c : *comps) {
         if (WaitForSingleObject(g_dl.cancel, 0) == WAIT_OBJECT_0) { allOk = false; lastErr = L"cancelled"; break; }
         std::wstring err;
-        bool ok = dl::downloadComponent(modelsDir, c.name, c.repo, c.subdir, c.files,
+        // The ONNX internal-engine set lands at the onnx-community ROOT
+        // (flat); everything else goes in a component subfolder of the PY
+        // models dir. (Previously everything went to dirModels(), so an
+        // in-app ONNX download landed where the C++ engine never looks.)
+        std::wstring base = modelsDir;
+        std::wstring compName = c.name;
+        if (c.name == L"onnx-internal-engine") {
+            base = acecpp::onnxDirPath();
+            compName = L"";
+        }
+        bool ok = dl::downloadComponent(base, compName, c.repo, c.subdir, c.files,
             [&](const dl::CompProgress& cp) {
                 dlLock();
                 g_dl.pct = cp.bytesTotal > 0 ? (int)(cp.bytesDone * 100 / cp.bytesTotal) : 0;
@@ -4630,6 +4650,7 @@ struct AceRects {
     RECT prog, statusLine, jobsLbl, modelsTxt, ledTxt, ledBox, xClose;
     RECT engPy, engCpp, setupBtn;
     RECT wizStatus, wizNote, wizProg, wizFolder, wizFast, wizQual, wizCancel;
+    RECT wizTitle, wizPyLbl, wizPyPath, wizOnnxLbl, wizOnnxPath, wizLocOnnx, wizDlOnnx;
     RECT row[6], rowAdd[6], rowPlay[6];
 };
 
@@ -4655,13 +4676,20 @@ static void aceRects(AceRects& R) {
     R.engPy      = { S(8),   S(442), S(58),  S(460) };
     R.engCpp     = { S(62),  S(442), S(114), S(460) };
     R.modelsTxt  = { S(122), S(442), S(462), S(460) };
-    R.wizStatus  = { S(12),  S(50),  S(458), S(66) };
-    R.wizFolder  = { S(12),  S(74),  S(112), S(96) };
-    R.wizFast    = { S(120), S(74),  S(252), S(96) };
-    R.wizQual    = { S(260), S(74),  S(392), S(96) };
-    R.wizCancel  = { S(400), S(74),  S(458), S(96) };
-    R.wizProg    = { S(12),  S(106), S(458), S(120) };
-    R.wizNote    = { S(12),  S(124), S(458), S(142) };
+    R.wizTitle   = { S(14),  S(34),  S(300), S(54)  };
+    R.wizPyLbl   = { S(14),  S(66),  S(240), S(82)  };
+    R.wizPyPath  = { S(14),  S(84),  S(456), S(100) };
+    R.wizFolder  = { S(14),  S(104), S(104), S(126) };
+    R.wizFast    = { S(112), S(104), S(244), S(126) };
+    R.wizQual    = { S(252), S(104), S(396), S(126) };
+    R.wizOnnxLbl = { S(14),  S(138), S(240), S(154) };
+    R.wizOnnxPath= { S(14),  S(156), S(456), S(172) };
+    R.wizLocOnnx = { S(14),  S(176), S(104), S(198) };
+    R.wizDlOnnx  = { S(112), S(176), S(244), S(198) };
+    R.wizStatus  = { S(14),  S(208), S(456), S(224) };
+    R.wizProg    = { S(14),  S(226), S(456), S(240) };
+    R.wizNote    = { S(14),  S(242), S(456), S(258) };
+    R.wizCancel  = { S(376), S(264), S(456), S(286) };
     for (int i = 0; i < 6; i++) {
         int y = S(354) + i * S(14);
         R.row[i]     = { S(8),   y, S(398), y + S(13) };
@@ -4708,9 +4736,11 @@ static const wchar_t* aceTipFor(int h) {
     case AH_RAMCACHE: return L"RAM CACHE: keep the engine models resident in system RAM - reloads are instant (first load happens in the background)";
     case AH_FREEIDLE: return L"FREE ON IDLE: release model memory when the queue is empty - frees VRAM/RAM for ComfyUI, LLMs and video jobs; the next generation reloads (fast with RAM CACHE on)";
     case AH_ORCH: return L"ORCHESTRATOR: publish the job queue + model memory state (ace\\orchestrator.json and /api/orch) so ComfyUI, LLM tools and video jobs can coordinate GPU usage - hold the queue or free VRAM on demand";
-    case AH_WFOLDER:return L"Choose the folder for the ACE-Step models";
+    case AH_WFOLDER:return L"LOCATE: point at the folder holding the PY engine models - verifies what is present";
     case AH_WFAST:  return L"Download the fast set (~27 GB): turbo 2B DiT + LM 1.7B + VAE + text encoder";
     case AH_WQUAL:  return L"Download the quality set (~46 GB): adds the XL 4B DiT";
+    case AH_WLOC_ONNX:return L"LOCATE: point at the folder holding the C++ engine ONNX models - verifies what is present";
+    case AH_WDL_ONNX:return L"Download the C++ ONNX engine set (~14 GB) into the ONNX folder";
     case AH_WCANCEL:return L"Cancel the running download, or close this panel";
     default: break;
     }
@@ -4899,37 +4929,82 @@ static void aceTakeAdd(int row, bool play) {
     InvalidateRect(g.hPlayer, nullptr, FALSE);
 }
 
-static void acePickModelsDir() {
+// Generic folder browse — returns the picked path (empty on cancel/fail).
+static std::wstring aceBrowseFolder(HWND owner, const wchar_t* title, const std::wstring& current) {
     IFileOpenDialog* dlg = nullptr;
     if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
                                 IID_IFileOpenDialog, (LPVOID*)&dlg)))
-        return;
+        return L"";
     DWORD opts = 0;
     dlg->GetOptions(&opts);
     dlg->SetOptions(opts | FOS_PICKFOLDERS);
-    std::wstring cur = ace::dirModels();
+    if (title) dlg->SetTitle(title);
     IShellItem* si = nullptr;
-    if (SUCCEEDED(SHCreateItemFromParsingName(cur.c_str(), nullptr, IID_IShellItem, (LPVOID*)&si))) {
+    if (!current.empty() &&
+        SUCCEEDED(SHCreateItemFromParsingName(current.c_str(), nullptr, IID_IShellItem, (LPVOID*)&si))) {
         dlg->SetFolder(si);
         si->Release();
     }
-    if (SUCCEEDED(dlg->Show(g.hAce))) {
+    std::wstring result;
+    if (SUCCEEDED(dlg->Show(owner))) {
         IShellItem* res = nullptr;
         if (SUCCEEDED(dlg->GetResult(&res))) {
             PWSTR path = nullptr;
             if (SUCCEEDED(res->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
-                std::wstring picked = path;
+                result = path;
                 CoTaskMemFree(path);
-                ace::setDirs(std::wstring(), picked, std::wstring());
-                iniSetStr(L"AceModels", picked);
-                ace::stopWorker();   // next generate loads from the new folder
-                aceNote("models dir -> " + wtou8(picked));
             }
             res->Release();
         }
     }
     dlg->Release();
+    return result;
+}
+
+// "What's in this folder" reports for the setup overlay.
+static std::wstring acePyModelsReport() {
+    int found = 0, total = 0;
+    std::wstring missing;
+    for (auto& c : dl::fastSet()) {
+        total++;
+        if (dl::componentPresent(ace::dirModels(), c.name)) found++;
+        else { if (!missing.empty()) missing += L", "; missing += c.name; }
+    }
+    if (found == total) return L"all present";
+    return std::to_wstring(found) + L"/" + std::to_wstring(total) + L" - missing " + missing;
+}
+// LOCATE / set the PY models folder (browse -> set -> verify -> report).
+static void acePickModelsDir() {
+    std::wstring picked = aceBrowseFolder(g.hAce, L"Locate the ACE-Step models folder (PY engine)",
+                                          ace::dirModels());
+    if (picked.empty()) { InvalidateRect(g.hAce, nullptr, FALSE); return; }
+    ace::setDirs(std::wstring(), picked, std::wstring());
+    iniSetStr(L"AceModels", picked);
+    ace::stopWorker();   // next generate loads from the new folder
+    g_aceMissing = aceFastSetMissing();
+    aceNote("PY models -> " + wtou8(picked) + " (" + wtou8(acePyModelsReport()) + ")");
     InvalidateRect(g.hAce, nullptr, FALSE);
+}
+
+// LOCATE / set the C++ engine's ONNX folder (browse -> set -> verify -> report).
+static void acePickOnnxDir() {
+    std::wstring picked = aceBrowseFolder(g.hAce, L"Locate the ONNX models folder (C++ engine)",
+                                          acecpp::onnxDirPath());
+    if (picked.empty()) { InvalidateRect(g.hAce, nullptr, FALSE); return; }
+    acecpp::setOnnxDir(picked);
+    acecpp::releaseNow();  // drop sessions loaded from the old folder
+    std::wstring why;
+    bool ready = acecpp::onnxReady(&why);
+    aceNote("ONNX models -> " + wtou8(picked) + " (" + wtou8(ready ? L"C++ engine ready" : why) + ")");
+    InvalidateRect(g.hAce, nullptr, FALSE);
+}
+
+// Download the C++ (ONNX) engine set into the onnx folder.
+static void aceWizOnnx() {
+    std::vector<dl::Component> set(dl::onnxSet());
+    if (aceStartDownload(set, L"C++ ONNX engine"))
+        aceNote("downloading C++ ONNX engine (~14 GB) to " + wtou8(acecpp::onnxDirPath()) + "...");
+    else aceNote("download already running");
 }
 
 static void aceWizFast() {
@@ -4952,6 +5027,8 @@ static int aceHitAt(const POINT& pt, const AceRects& R) {
         if (PtInRect(&R.wizFolder, pt)) return AH_WFOLDER;
         if (PtInRect(&R.wizFast, pt)) return AH_WFAST;
         if (PtInRect(&R.wizQual, pt)) return AH_WQUAL;
+        if (PtInRect(&R.wizLocOnnx, pt)) return AH_WLOC_ONNX;
+        if (PtInRect(&R.wizDlOnnx, pt)) return AH_WDL_ONNX;
         if (PtInRect(&R.wizCancel, pt)) return AH_WCANCEL;
         return AH_NONE;
     }
@@ -4987,7 +5064,7 @@ static void aceClick(int h) {
     case AH_DUR:   g_aceDurIdx = (g_aceDurIdx + 1) % 6; saveSettings(); break;
     case AH_OFF:   g_aceOffIdx = (g_aceOffIdx + 1) % 3; saveSettings(); break;
     case AH_GEN:   aceGenerate(); break;
-    case AH_FOLDER: acePickModelsDir(); g_aceMissing = aceFastSetMissing(); break;
+    case AH_FOLDER: acePickModelsDir(); break;  // report + g_aceMissing set inside
     case AH_ENGPY:
         g_aceEngine = 0; saveSettings();
         aceNote("engine: python worker");
@@ -5035,9 +5112,11 @@ static void aceClick(int h) {
             aceNote("free-on-idle off — models stay cached");
         }
         break;
-    case AH_WFOLDER: acePickModelsDir(); g_aceMissing = aceFastSetMissing(); break;
+    case AH_WFOLDER: acePickModelsDir(); break;
     case AH_WFAST: aceWizFast(); break;
     case AH_WQUAL: aceWizQuality(); break;
+    case AH_WLOC_ONNX: acePickOnnxDir(); break;
+    case AH_WDL_ONNX: aceWizOnnx(); break;
     case AH_WCANCEL:
         if (dlSnapshot().active) aceWizCancelClick();
         else g_aceWizForced = false;
@@ -5349,72 +5428,108 @@ static void acePaintAll(HDC dc) {
             RECT panel2 = { panel.left + S(2), panel.top + S(2), panel.right - S(2), panel.bottom - S(2) };
             FrameRect(dc, &panel2, brushFor(theme::RED_DIM));
             SetBkMode(dc, TRANSPARENT);
-            HFONT fo2 = (HFONT)SelectObject(dc, g.fUi);
-            SetTextColor(dc, theme::RED_HI);
-            RECT wt = { panel.left + S(10), panel.top + S(6), panel.right - S(10), panel.top + S(24) };
-            DrawTextW(dc, L"MODEL SETUP", -1, &wt,
-                      DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT);
-            SelectObject(dc, fo2);
-            HPEN hpen = CreatePen(PS_SOLID, 1, theme::RED_DIM);
-            HPEN hop = (HPEN)SelectObject(dc, hpen);
-            MoveToEx(dc, panel.left + S(8), panel.top + S(28), nullptr);
-            LineTo(dc, panel.right - S(8), panel.top + S(28));
-            SelectObject(dc, hop);
-            DeleteObject(hpen);
-            fo2 = (HFONT)SelectObject(dc, g.fTiny);
-            std::wstring stat;
-            if (ds.active) {
-                wchar_t b[192];
-                swprintf(b, 192, L"downloading %s  %d%%", wtou8(ds.target).c_str(), ds.pct);
-                stat = b;
-            } else if (!ds.err.empty()) {
-                stat = L"error: " + ds.err;
-            } else if (ds.ok && !g_aceMissing) {
-                stat = L"all models present - ready to generate";
-            } else {
-                stat = L"missing:";
-                for (auto& nm : g_aceMissingNames) stat += L" " + nm;
+
+            // --- title + separator ---
+            {
+                HFONT fo = (HFONT)SelectObject(dc, g.fUi);
+                SetTextColor(dc, theme::RED_HI);
+                DrawTextW(dc, L"MODEL SETUP", -1, &R.wizTitle,
+                          DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+                SelectObject(dc, fo);
             }
-            SetTextColor(dc, (ds.active || ds.err.empty()) ? theme::TEXT : theme::RED_HI);
-            DrawTextW(dc, stat.c_str(), -1, &R.wizStatus,
-                      DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
-            if (ds.active) {
-                std::wstring note = ds.currentFile;
-                if (ds.bytesTotal > 0) {
-                    wchar_t b[96];
-                    swprintf(b, 96, L"   %lld / %lld MB",
-                             ds.bytesDone / 1048576, ds.bytesTotal / 1048576);
-                    note += b;
-                }
+            {
+                HPEN hp = CreatePen(PS_SOLID, 1, theme::RED_DIM);
+                HPEN ho = (HPEN)SelectObject(dc, hp);
+                MoveToEx(dc, panel.left + S(8), panel.top + S(28), nullptr);
+                LineTo(dc, panel.right - S(8), panel.top + S(28));
+                SelectObject(dc, ho);
+                DeleteObject(hp);
+            }
+
+            // section header (colored label + underline) + path line helpers
+            auto sectionHdr = [&](RECT& rr, const wchar_t* text) {
+                HFONT fo = (HFONT)SelectObject(dc, g.fUi);
+                SetTextColor(dc, theme::RED_HI);
+                DrawTextW(dc, text, -1, &rr, DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+                SelectObject(dc, fo);
+                HPEN hp = CreatePen(PS_SOLID, 1, theme::RED_DIM);
+                HPEN ho = (HPEN)SelectObject(dc, hp);
+                MoveToEx(dc, rr.left, rr.bottom + S(2), nullptr);
+                LineTo(dc, cw - S(14), rr.bottom + S(2));
+                SelectObject(dc, ho);
+                DeleteObject(hp);
+            };
+            auto pathLine = [&](RECT& rr, const std::wstring& path) {
+                HFONT fo = (HFONT)SelectObject(dc, g.fTiny);
                 SetTextColor(dc, theme::TEXT_DIM);
-                DrawTextW(dc, note.c_str(), -1, &R.wizNote,
+                DrawTextW(dc, path.empty() ? L"..." : path.c_str(), -1, &rr,
                           DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
+                SelectObject(dc, fo);
+            };
+
+            // --- PY engine section ---
+            sectionHdr(R.wizPyLbl, L"PY ENGINE   (fast / quality tiers)");
+            pathLine(R.wizPyPath, g_aceModelsDir);
+            aceBtn(dc, R.wizFolder, L"LOCATE", g_aceHov == AH_WFOLDER, false, false, g.fTiny, theme::TEXT);
+            aceBtn(dc, R.wizFast, L"DOWNLOAD FAST", g_aceHov == AH_WFAST, false, ds.active, g.fTiny, theme::TEXT);
+            aceBtn(dc, R.wizQual, L"DOWNLOAD QUALITY", g_aceHov == AH_WQUAL, false, ds.active, g.fTiny, theme::TEXT);
+
+            // --- C++ engine (ONNX) section ---
+            sectionHdr(R.wizOnnxLbl, L"C++ ENGINE   (ONNX internal)");
+            pathLine(R.wizOnnxPath, g_aceOnnxDir);
+            aceBtn(dc, R.wizLocOnnx, L"LOCATE", g_aceHov == AH_WLOC_ONNX, false, false, g.fTiny, theme::TEXT);
+            aceBtn(dc, R.wizDlOnnx, L"DOWNLOAD C++", g_aceHov == AH_WDL_ONNX, false, ds.active, g.fTiny, theme::TEXT);
+
+            // --- status / progress / note (all cached - no disk in paint) ---
+            {
+                HFONT fo = (HFONT)SelectObject(dc, g.fTiny);
+                std::wstring stat;
+                if (ds.active) {
+                    wchar_t b[192];
+                    swprintf(b, 192, L"downloading %s  %d%%", wtou8(ds.target).c_str(), ds.pct);
+                    stat = b;
+                } else if (!ds.err.empty()) {
+                    stat = L"error: " + ds.err;
+                } else {
+                    std::wstring py = g_aceMissing ? L"PY: missing models" : L"PY: ready";
+                    stat = py + L"      C++: " +
+                           (g_aceOnnxReport.empty() ? std::wstring(L"...") : g_aceOnnxReport);
+                }
+                SetTextColor(dc, (ds.active || ds.err.empty()) ? theme::TEXT : theme::RED_HI);
+                DrawTextW(dc, stat.c_str(), -1, &R.wizStatus,
+                          DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
+                if (ds.active) {
+                    std::wstring note = ds.currentFile;
+                    if (ds.bytesTotal > 0) {
+                        wchar_t b[96];
+                        swprintf(b, 96, L"   %lld / %lld MB",
+                                 ds.bytesDone / 1048576, ds.bytesTotal / 1048576);
+                        note += b;
+                    }
+                    SetTextColor(dc, theme::TEXT_DIM);
+                    DrawTextW(dc, note.c_str(), -1, &R.wizNote,
+                              DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
+                }
+                SelectObject(dc, fo);
             }
-            RECT tr2 = R.wizProg;
-            fillR(dc, tr2, theme::LED_BG);
-            FrameRect(dc, &tr2, brushFor(theme::RED_DIM));
-            if (ds.active && ds.bytesTotal > 0) {
-                int pw3 = R.wizProg.right - R.wizProg.left - 4;
-                int fw3 = (int)((long long)pw3 * ds.bytesDone / ds.bytesTotal);
-                if (fw3 > 0) {
-                    RECT fr3 = { R.wizProg.left + 2, R.wizProg.top + 2,
-                                 R.wizProg.left + 2 + fw3, R.wizProg.bottom - 2 };
-                    fillR(dc, fr3, theme::RED);
+            {
+                RECT tr2 = R.wizProg;
+                fillR(dc, tr2, theme::LED_BG);
+                FrameRect(dc, &tr2, brushFor(theme::RED_DIM));
+                if (ds.active && ds.bytesTotal > 0) {
+                    int pw3 = R.wizProg.right - R.wizProg.left - 4;
+                    int fw3 = (int)((long long)pw3 * ds.bytesDone / ds.bytesTotal);
+                    if (fw3 > 0) {
+                        RECT fr3 = { R.wizProg.left + 2, R.wizProg.top + 2,
+                                     R.wizProg.left + 2 + fw3, R.wizProg.bottom - 2 };
+                        fillR(dc, fr3, theme::RED);
+                    }
                 }
             }
-            SelectObject(dc, fo2);
-            aceBtn(dc, R.wizFolder, L"CHOOSE FOLDER", g_aceHov == AH_WFOLDER, false, false,
-                   g.fTiny, theme::TEXT);
-            aceBtn(dc, R.wizFast, L"DOWNLOAD FAST", g_aceHov == AH_WFAST, false, ds.active,
-                   g.fTiny, theme::TEXT);
-            aceBtn(dc, R.wizQual, L"DOWNLOAD QUALITY", g_aceHov == AH_WQUAL, false, false,
-                   g.fTiny, theme::TEXT);
             if (ds.active)
-                aceBtn(dc, R.wizCancel, L"CANCEL", g_aceHov == AH_WCANCEL, false, false,
-                       g.fTiny, theme::TEXT);
+                aceBtn(dc, R.wizCancel, L"CANCEL", g_aceHov == AH_WCANCEL, false, false, g.fTiny, theme::TEXT);
             else
-                aceBtn(dc, R.wizCancel, L"CLOSE", g_aceHov == AH_WCANCEL, false, false,
-                       g.fTiny, theme::TEXT);
+                aceBtn(dc, R.wizCancel, L"CLOSE", g_aceHov == AH_WCANCEL, false, false, g.fTiny, theme::TEXT);
         }
     }
 }
@@ -5467,6 +5582,8 @@ static LRESULT CALLBACK AceProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         g_aceMissing = snap.missing;
         g_aceMissingNames = snap.missingNames;
         g_aceModelsDir = snap.modelsDir;
+        g_aceOnnxDir = snap.onnxDir;
+        g_aceOnnxReport = snap.onnxReport;
         aceUpdateChrome(hwnd);
         // tooltip: separate topmost popup window (EDIT children would
         // composite over anything painted into the studio window)
