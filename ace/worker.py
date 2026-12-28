@@ -75,6 +75,23 @@ GPU_ORCH_TTL = 240.0        # seconds a lock stays valid without a refresh
 GPU_ORCH_MAX_WAIT = 1800.0  # last-resort deadlock escape (then take it anyway)
 
 
+def _unique_out_path(dirpath, title):
+    # Sanitize a user title into a safe filename, then append _1, _2, ... until
+    # the name is free, so an existing take is NEVER overwritten. Character
+    # codes (92=\\ 47=/ 58=: 42=* 63=? 34=" 60=< 62=> 124=|) avoid literal escapes.
+    bad = {92, 47, 58, 42, 63, 34, 60, 62, 124}
+    clean = "".join("_" if ord(ch) in bad else ch for ch in title).strip()
+    if not clean:
+        clean = "track"
+    clean = clean[:80]
+    cand = os.path.join(dirpath, clean + ".wav")
+    n = 1
+    while os.path.exists(cand) and n < 10000:
+        cand = os.path.join(dirpath, clean + "_" + str(n) + ".wav")
+        n += 1
+    return cand
+
+
 def _orch_read(path):
     try:
         return json.loads(Path(path).read_text(encoding="utf-8"))
@@ -379,6 +396,17 @@ def main():
             secs = time.time() - t0
             if result.success:
                 files = [a["path"] for a in result.audios]
+                title = str(job.get("title") or "").strip()
+                if title:
+                    renamed = []
+                    for fp in files:
+                        try:
+                            tgt = _unique_out_path(os.path.dirname(fp), title)
+                            os.replace(fp, tgt)
+                            renamed.append(tgt)
+                        except OSError:
+                            renamed.append(fp)
+                    files = renamed
                 seeds = [(a.get("params") or {}).get("seed") for a in result.audios]
                 meta = (result.extra_outputs or {}).get("lm_metadata") or {}
                 write_json(done / (jid + ".json"), {
