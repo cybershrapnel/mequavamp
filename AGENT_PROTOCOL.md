@@ -123,8 +123,8 @@ Studio's FOLDER button; default `J:\AceStep\models`).
 
 | Command | Params | Result fields |
 |---|---|---|
-| `gen` | `caption`, `lyrics`, `instrumental` (bool), `tier` ("fast"=2B turbo / "quality"=4B XL turbo), `dit`/`lm` (explicit model names), `thinking` (bool, default true), `bpm`, `duration` (s), `keyscale`, `steps`, `batch` (1-8), `seed` (-1 random), `guidance`, `shift`, `format` ("wav" default), `offload` ("auto"/"on"/"off"), `quant` | `id`, `state:"queued"` |
-| `genstatus` | — | `worker{alive,state,pct,desc,msg,vram_mb,dit,lm}`, `pending`, `takes[]` (`{id,file,seed,bpm,duration,keyscale,tier,secs}` newest-first) |
+| `gen` | `title` (names the output file; `_N` dedup, never overwrites), `caption`, `lyrics`, `instrumental` (bool — forces the `[Instrumental]` lyrics marker, the real ACE-Step mechanism), `tier` ("fast"=2B turbo / "quality"=4B XL turbo), `dit`/`lm` (explicit model names), `thinking` (bool, default true), `bpm`, `duration` (s; internal engine clamps 10-600), `keyscale`, `vocal_language`, `steps`, `batch` (1-8), `seed` (-1 random), `guidance`, `shift`, `format` ("wav" default), `offload` ("auto"/"on"/"off"), `quant`, and remix/cover: `task_type` ("cover"), `src_audio`/`reference_audio` (file path = base latent), `audio_cover_strength`, `repainting_start`/`repainting_end` | `id`, `state:"queued"` |
+| `genstatus` | — | `worker{alive,state,pct,desc,msg,vram_mb,dit,lm}`, `pending`, `takes[]` (`{id,file,seed,bpm,duration,keyscale,tier,secs,caption,lyrics,title,instrumental}` newest-first — caption/lyrics feed the Studio's reuse buttons) |
 | `genadd` | `id` | `added`, `first` (playlist index), `count`, `file` |
 
 Worker states: `loading` (importing/boot), `loading`+desc (model load),
@@ -278,7 +278,10 @@ Note: agent/web `gen` respects the Studio's engine mode (PY worker or the
 internal C++ kernel) — external apps do not need to care which runs.
 **Internal-engine v1 limit**: the DiT-only kernel conditions on lyric TEXT —
 `gen` with the internal engine requires a non-empty `lyrics` (and refuses
-`instrumental`) with a clear error instead of producing junk. Lyrics-free or
+`instrumental`) with a clear error instead of producing junk. It also enforces the DiT's
+conditioning rule **tokens <= T/2** (T = duration*25): lyrics+prompt too long
+for the duration are rejected up front with an actionable message ("need >= Xs
+of audio ... raise DUR or shorten lyrics") instead of an ORT crash. Lyrics-free or
 instrumental generation → use the PY engine (full pipeline; its LM handles
 both). LM glue for the kernel is the planned phase B.
 
