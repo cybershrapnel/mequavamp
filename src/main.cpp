@@ -18,6 +18,7 @@
 #include <shobjidl.h>
 #include <commdlg.h>
 #include <random>
+#include <gdiplus.h>
 #include <map>
 #include <cctype>
 #include <cmath>
@@ -172,7 +173,8 @@ enum { AH_NONE = 0, AH_TF, AH_TQ, AH_THINK, AH_INSTR, AH_DUR, AH_OFF, AH_GEN,
        AH_WLOC_ONNX, AH_WDL_ONNX,
        AH_XCLOSE, AH_RAMCACHE, AH_FREEIDLE, AH_ORCH, AH_QUEUE_TOGGLE,
        AH_REMIX, AH_REMIX_CLR, AH_MAX,
-       AH_LYR0 = AH_MAX + 1, AH_PRM0 = AH_LYR0 + 6, AH_SNG0 = AH_PRM0 + 6 };
+       AH_LYR0 = AH_MAX + 1, AH_PRM0 = AH_LYR0 + 6, AH_SNG0 = AH_PRM0 + 6,
+       AH_UITOGL = AH_SNG0 + 6 };
 static int g_aceTier = 0;          // 0 = fast (2B turbo), 1 = quality (4B XL turbo)
 static bool g_aceThink = true;     // use the 5Hz LM (richer results, slower)
 static bool g_aceInstr = false;    // instrumental (no vocals)
@@ -203,6 +205,7 @@ static bool g_aceQueueOpen = true;  // JOBS detail rows expanded (NOW-bar dropdo
 static bool g_aceMaximized = false; // studio maximized (normal size OR maximized - never resized)
 static RECT g_aceNormalRect = { 0, 0, 0, 0 };   // saved normal-mode rect (session)
 static std::wstring g_aceRemixSrc;              // remix source audio = base latent (empty = off)
+static bool g_aceUiV2 = false;  // studio V2: fancy AI-generator UI (V1 = classic vampire deck)
 static inline int aceH() { return g_aceQueueOpen ? ACEH_EXP : ACEH_COL; }
 
 // One row of the merged JOBS view: engine queue + running + done takes.
@@ -1360,6 +1363,7 @@ static void saveSettings() {
     iniSet(L"AceOrch", g_aceOrch);
     iniSet(L"AceQueueOpen", g_aceQueueOpen ? 1 : 0);
     iniSet(L"AceMax", g_aceMaximized ? 1 : 0);
+    iniSet(L"AceUiV2", g_aceUiV2 ? 1 : 0);
     ace::writeIdlePolicy();
     if (g.hAce && IsWindow(g.hAce)) {
         RECT r; GetWindowRect(g.hAce, &r);
@@ -1471,6 +1475,7 @@ static void loadSettings() {
     g_aceOrch = iniGet(L"AceOrch", 1);
     g_aceQueueOpen = iniGet(L"AceQueueOpen", 1) != 0;
     g_aceMaximized = iniGet(L"AceMax", 0) != 0;
+    g_aceUiV2 = iniGet(L"AceUiV2", 0) != 0;
     ace::writeIdlePolicy();
     if (g_aceTier < 0) g_aceTier = 0;
     if (g_aceTier > 1) g_aceTier = 1;
@@ -4810,7 +4815,7 @@ static void agentPoll() {
 // ---------------------------------------------------------------------
 struct AceRects {
     RECT tierFast, tierQual, think, instr, ramCache, freeIdle, orch, durBtn, offBtn, gen, folder;
-    RECT prog, statusLine, jobsLbl, modelsTxt, ledTxt, ledBox, xClose, xMax;
+    RECT prog, statusLine, jobsLbl, modelsTxt, ledTxt, ledBox, xClose, xMax, v2Btn;
     RECT engPy, engCpp, setupBtn;
     RECT wizStatus, wizNote, wizProg, wizFolder, wizFast, wizQual, wizCancel;
     RECT wizTitle, wizPyLbl, wizPyPath, wizOnnxLbl, wizOnnxPath, wizLocOnnx, wizDlOnnx;
@@ -4829,6 +4834,7 @@ static void aceRects(AceRects& R) {
     int RB = winW - S(6);
     int RW = RB - S(6);
     R.xMax       = { RB - S(50), S(4), RB - S(26), S(20) };
+    R.v2Btn      = { RB - S(78), S(4), RB - S(54), S(20) };
     R.xClose     = { RB - S(18), S(4), RB,          S(20) };
     R.titleFrame = { S(6),   S(38),  RW,  S(56)  };   // TITLE (names the output file)
     R.framePrompt= { S(6),   S(118), RW,  S(164) };
@@ -4933,6 +4939,7 @@ static const wchar_t* aceTipFor(int h) {
         : L"SHOW DETAIL: expand the full queue + generated-tracks list";
     case AH_XCLOSE: return L"Close the studio - reopen it with the ACE button on the player";
     case AH_MAX:    return L"MAXIMIZE / RESTORE: the studio is fixed-size - normal window or maximized (no drag-resizing)";
+    case AH_UITOGL: return L"Toggle the studio look: V1 classic vampire deck  /  V2 fancy AI-generator UI";
     case AH_REMIX:  return L"REMIX SOURCE: pick an audio file (or press SNG on a take) - the next GENERATE uses it as the base latent (cover, PY engine)";
     case AH_REMIX_CLR: return L"CLEAR REMIX SOURCE: the next GENERATE goes back to plain text2music";
     case AH_RAMCACHE: return L"RAM CACHE: keep the engine models resident in system RAM - reloads are instant (first load happens in the background)";
@@ -5308,6 +5315,7 @@ static void aceWizQuality() {
 static int aceHitAt(const POINT& pt, const AceRects& R) {
     if (PtInRect(&R.xClose, pt)) return AH_XCLOSE;
     if (PtInRect(&R.xMax, pt)) return AH_MAX;
+    if (PtInRect(&R.v2Btn, pt)) return AH_UITOGL;
     // the setup overlay swallows everything while it is up
     DlSnap ds = dlSnapshot();
     if (ds.active || g_aceMissing || g_aceWizForced) {
@@ -5450,6 +5458,11 @@ static void aceClick(int h) {
         }
         break;
     case AH_MAX: aceSetMaximized(!g_aceMaximized); break;
+    case AH_UITOGL:
+        g_aceUiV2 = !g_aceUiV2; saveSettings();
+        aceNote(g_aceUiV2 ? "studio UI: V2 (fancy)" : "studio UI: V1 (classic)");
+        if (g.hAce) InvalidateRect(g.hAce, nullptr, FALSE);
+        break;
     case AH_REMIX: acePickRemixSrc(); break;
     case AH_REMIX_CLR:
         g_aceRemixSrc.clear();
@@ -5601,10 +5614,18 @@ static void acePaintAll(HDC dc) {
                   DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT);
         SelectObject(dc, g.fTiny);
         SetTextColor(dc, theme::TEXT_DIM);
-        RECT st = { cw - S(240), 0, cw - S(64), hh };
+        RECT st = { cw - S(240), 0, cw - S(88), hh };
         DrawTextW(dc, L"neural music generation", -1, &st,
                   DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
         SelectObject(dc, fo);
+        RECT vb = R.v2Btn;
+        if (g_aceHov == AH_UITOGL) fillR(dc, vb, theme::RED_DIM);
+        SetBkMode(dc, TRANSPARENT);
+        HFONT v2fo = (HFONT)SelectObject(dc, g.fSmall);
+        SetTextColor(dc, g_aceHov == AH_UITOGL ? theme::WHITE : (g_aceUiV2 ? theme::EMBER : theme::TEXT_DIM));
+        DrawTextW(dc, g_aceUiV2 ? L"V1" : L"V2", -1, &vb,
+                  DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+        SelectObject(dc, v2fo);
         RECT mb = R.xMax;
         if (g_aceHov == AH_MAX) fillR(dc, mb, theme::RED_DIM);
         SetBkMode(dc, TRANSPARENT);
@@ -5991,6 +6012,392 @@ static void acePaintAll(HDC dc) {
     }
 }
 
+// ---------- V2 studio palette + paint helpers (fancy AI-generator look) ----------
+namespace v2pal {
+    static const COLORREF BG    = RGB(10, 12, 17);
+    static const COLORREF BG2   = RGB(13, 16, 23);
+    static const COLORREF CARD  = RGB(18, 22, 31);
+    static const COLORREF CARD2 = RGB(22, 27, 38);
+    static const COLORREF LINE  = RGB(40, 47, 62);
+    static const COLORREF TEXT  = RGB(238, 241, 247);
+    static const COLORREF MUTED = RGB(174, 182, 196);
+    static const COLORREF MUTED2= RGB(133, 141, 157);
+    static const COLORREF INDIGO= RGB(99, 102, 241);
+    static const COLORREF PURPLE= RGB(168, 85, 247);
+    static const COLORREF PINK  = RGB(236, 72, 153);
+    static const COLORREF CYAN  = RGB(34, 211, 238);
+    static const COLORREF GREEN = RGB(52, 211, 153);
+    static const COLORREF RED   = RGB(248, 113, 113);
+    static const COLORREF AMBER = RGB(251, 191, 36);
+    static const COLORREF WHITE = RGB(255, 255, 255);
+}
+static inline Gdiplus::Color v2c(COLORREF c, BYTE a = 255) {
+    return Gdiplus::Color(a, GetRValue(c), GetGValue(c), GetBValue(c));
+}
+static void v2Round(Gdiplus::GraphicsPath& p, const RECT& r, float rad) {
+    float x = (float)r.left, y = (float)r.top;
+    float w = (float)(r.right - r.left), h = (float)(r.bottom - r.top);
+    float d = rad * 2; if (d > w) d = w; if (d > h) d = h; if (d < 1) d = 1;
+    p.AddArc(x, y, d, d, 180, 90);
+    p.AddArc(x + w - d, y, d, d, 270, 90);
+    p.AddArc(x + w - d, y + h - d, d, d, 0, 90);
+    p.AddArc(x, y + h - d, d, d, 90, 90);
+    p.CloseFigure();
+}
+
+// V2 (fancy) studio paint - ltx-strata-style: deep-space dark, rounded cards,
+// indigo->purple->pink gradient accents, cyan/pink highlights, ambient glow.
+// Same rects/hit-testing as V1 (aceRects); only the look changes. Single GDI+
+// pass (shapes + DrawString). All state from cached globals - no disk in paint.
+static void acePaintAllV2(HDC dc) {
+    RECT cr; GetClientRect(g.hAce, &cr);
+    int cw = cr.right, ch = cr.bottom;
+    if (cw <= 0 || ch <= 0) return;
+    AceRects R; aceRects(R);
+    using namespace Gdiplus;
+    using namespace v2pal;
+    Graphics gfx(dc);
+    gfx.SetSmoothingMode(SmoothingModeAntiAlias);
+    gfx.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
+    HFONT fBig = g.fUi, fSm = g.fSmall, fXs = g.fTiny;
+
+    auto TXT = [&](const wchar_t* s, const RECT& r, COLORREF col, HFONT fnt, int align, bool ellip) {
+        GdiFlush();   // commit pending GDI+ shapes, then paint GDI text on top
+        SetBkMode(dc, TRANSPARENT);
+        HFONT om = (HFONT)SelectObject(dc, fnt);
+        SetTextColor(dc, col);
+        UINT df = DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER
+                | (align == 1 ? DT_CENTER : (align == 2 ? DT_RIGHT : DT_LEFT))
+                | (ellip ? DT_END_ELLIPSIS : 0);
+        RECT rc = r;
+        DrawTextW(dc, s, -1, &rc, df);
+        SelectObject(dc, om);
+    };
+    auto card = [&](const RECT& r, COLORREF fill, REAL rad, COLORREF border, REAL bw) {
+        GraphicsPath p; v2Round(p, r, rad);
+        SolidBrush fb(v2c(fill)); gfx.FillPath(&fb, &p);
+        if (border) { Pen pen(v2c(border), bw); gfx.DrawPath(&pen, &p); }
+    };
+    auto pill = [&](const RECT& r, COLORREF fill, COLORREF border, REAL bw) {
+        GraphicsPath p; v2Round(p, r, (REAL)(r.bottom - r.top) / 2);
+        SolidBrush fb(v2c(fill)); gfx.FillPath(&fb, &p);
+        if (border) { Pen pen(v2c(border), bw); gfx.DrawPath(&pen, &p); }
+    };
+    auto grad = [&](const RECT& r, COLORREF c1, COLORREF c2, REAL rad, bool halo) {
+        GraphicsPath p; v2Round(p, r, rad);
+        if (halo) { Pen hp(v2c(c1, 70), 4); gfx.DrawPath(&hp, &p); }
+        RectF fr((REAL)r.left, (REAL)r.top, (REAL)(r.right - r.left), (REAL)(r.bottom - r.top));
+        LinearGradientBrush lb(fr, v2c(c1), v2c(c2), LinearGradientModeForwardDiagonal);
+        gfx.FillPath(&lb, &p);
+    };
+
+    // ===== background + ambient glow =====
+    gfx.Clear(v2c(BG));
+    {
+        struct GL { float cx, cy, rad; COLORREF c; int a; };
+        GL glows[] = {
+            { (float)cw * 0.10f, (float)-S(30), (float)S(330), PURPLE, 34 },
+            { (float)cw * 0.95f, (float)S(20),  (float)S(290), CYAN,   22 },
+            { (float)cw * 0.55f, (float)ch + S(40), (float)S(350), PINK, 18 },
+        };
+        for (auto& gl : glows) {
+            GraphicsPath gp; gp.AddEllipse(gl.cx - gl.rad, gl.cy - gl.rad, gl.rad * 2, gl.rad * 2);
+            PathGradientBrush pgb(&gp);
+            pgb.SetCenterColor(v2c(gl.c, (BYTE)gl.a));
+            Color sur = v2c(BG); INT scCnt = 1; pgb.SetSurroundColors(&sur, &scCnt);
+            gfx.FillPath(&pgb, &gp);
+        }
+    }
+
+    // ===== header =====
+    {
+        Pen ln(v2c(LINE), 1); gfx.DrawLine(&ln, 0.0f, (REAL)S(24) - 0.5f, (REAL)cw, (REAL)S(24) - 0.5f);
+        RECT logo = { S(8), S(5), S(22), S(19) };
+        grad(logo, INDIGO, PINK, (REAL)S(4), false);
+        TXT(L"\u266b", logo, WHITE, fSm, 1, false);
+        TXT(L"ACE\u00b7STEP STUDIO", { S(28), 0, S(220), S(24) }, TEXT, fBig, 0, false);
+        // status pill (right of title, left of the window buttons)
+        std::wstring pillTxt;
+        COLORREF pillCol = MUTED2;
+        if (!g_aceAlive) { pillTxt = L"worker offline"; pillCol = RED; }
+        else if (g_aceSt.state == "generating") { pillTxt = L"generating"; pillCol = CYAN; }
+        else if (g_aceSt.state == "loading" || g_aceSt.state == "boot") { pillTxt = L"loading"; pillCol = AMBER; }
+        else if (g_aceSt.state == "idle") { pillTxt = L"ready"; pillCol = GREEN; }
+        else { pillTxt = u8tow(g_aceSt.state.c_str()).c_str(); pillCol = MUTED; }
+        SIZE ps; { HDC mdc = CreateCompatibleDC(dc); HFONT om = (HFONT)SelectObject(mdc, fXs);
+            GetTextExtentPoint32W(mdc, pillTxt.c_str(), (int)pillTxt.size(), &ps); SelectObject(mdc, om); DeleteDC(mdc); }
+        int pw = ps.cx + S(20);
+        RECT sp = { R.v2Btn.left - S(8) - pw, S(5), R.v2Btn.left - S(8), S(19) };
+        pill(sp, CARD2, LINE, 1);
+        { int dy = (sp.top + sp.bottom) / 2;
+          SolidBrush db(v2c(pillCol)); gfx.FillEllipse(&db, (REAL)(sp.left + S(6)), (REAL)(dy - S(2.5)), (REAL)S(5), (REAL)S(5)); }
+        TXT(pillTxt.c_str(), { sp.left + S(14), sp.top, sp.right - S(4), sp.bottom }, pillCol, fXs, 0, false);
+        // window buttons: V2/V1 toggle, MAX, X - as ghost pills
+        auto winbtn = [&](const RECT& r, const wchar_t* label, int id, COLORREF col) {
+            bool hov = (g_aceHov == id);
+            pill(r, hov ? CARD2 : BG, hov ? LINE : BG, 1);
+            if (hov) { GraphicsPath p; v2Round(p, r, (REAL)(r.bottom - r.top) / 2); Pen pen(v2c(LINE), 1); gfx.DrawPath(&pen, &p); }
+            TXT(label, r, col, fSm, 1, false);
+        };
+        winbtn(R.v2Btn, g_aceUiV2 ? L"V1" : L"V2", AH_UITOGL, g_aceUiV2 ? AMBER : MUTED);
+        winbtn(R.xMax, g_aceMaximized ? L"RES" : L"MAX", AH_MAX, MUTED);
+        winbtn(R.xClose, L"\u2715", AH_XCLOSE, MUTED);
+    }
+
+    // ===== section card helper =====
+    auto sect = [&](const RECT& inner, const wchar_t* label) {
+        RECT outer = { inner.left - S(4), inner.top - S(13), inner.right + S(4), inner.bottom + S(4) };
+        card(outer, CARD, (REAL)S(7), LINE, 1);
+        if (label) TXT(label, { outer.left + S(8), outer.top + S(1), outer.right - S(8), outer.top + S(12) }, MUTED2, fXs, 0, false);
+    };
+
+    // ===== TITLE =====
+    sect(R.titleFrame, L"TITLE  (optional \u2014 names the file)");
+    card({ R.titleFrame.left + S(3), R.titleFrame.top + S(13), R.titleFrame.right - S(3), R.titleFrame.bottom - S(3) }, BG2, (REAL)S(4), LINE, 1);
+
+    // ===== MODEL: tier cards + LED =====
+    TXT(L"MODEL", { S(8), S(60), S(200), S(70) }, MUTED2, fXs, 0, false);
+    {
+        auto tier2 = [&](const RECT& r, const wchar_t* title, const wchar_t* sub, bool active) {
+            if (active) grad(r, INDIGO, PURPLE, (REAL)S(7), true);
+            else card(r, CARD2, (REAL)S(7), LINE, 1);
+            TXT(title, { r.left + S(8), r.top + S(3), r.right - S(6), r.top + S(15) }, active ? WHITE : TEXT, fSm, 0, false);
+            TXT(sub, { r.left + S(8), r.top + S(15), r.right - S(6), r.bottom - S(2) }, active ? WHITE : MUTED, fXs, 0, true);
+        };
+        tier2(R.tierFast, L"FAST", L"2B turbo \u00b7 quick drafts", g_aceTier == 0);
+        tier2(R.tierQual, L"QUALITY", L"4B XL turbo \u00b7 richer audio", g_aceTier == 1);
+    }
+    {   // LED / worker status card
+        card(R.ledBox, CARD2, (REAL)S(7), LINE, 1);
+        COLORREF led = MUTED2;
+        std::wstring ledTxt = L"WORKER OFFLINE";
+        if (g_aceAlive) {
+            const std::string& st = g_aceSt.state;
+            if (st == "generating") { led = CYAN;  wchar_t b[32]; swprintf(b, 32, L"GENERATING %d%%", g_aceSt.pct); ledTxt = b; }
+            else if (st == "loading" || st == "boot") { led = AMBER; ledTxt = L"LOADING MODELS"; }
+            else if (st == "idle") { led = GREEN; ledTxt = L"READY"; }
+            else { led = AMBER; ledTxt = u8tow(st.c_str()); }
+        }
+        int dy = (R.ledBox.top + R.ledBox.bottom) / 2;
+        SolidBrush db(v2c(led, g_aceAlive ? 255 : 120));
+        gfx.FillEllipse(&db, (REAL)(R.ledBox.left + S(9)), (REAL)(dy - S(4)), (REAL)S(8), (REAL)S(8));
+        if (g_aceAlive) { Pen rp(v2c(led, 90), 2); GraphicsPath rp2; rp2.AddEllipse((REAL)(R.ledBox.left + S(7)), (REAL)(dy - S(6)), (REAL)S(12), (REAL)S(12)); gfx.DrawPath(&rp, &rp2); }
+        TXT(ledTxt.c_str(), { R.ledBox.left + S(22), R.ledBox.top, R.ledBox.right - S(6), R.ledBox.bottom }, g_aceAlive ? TEXT : MUTED2, fXs, 0, true);
+    }
+
+    // ===== PROMPT / LYRICS wells =====
+    TXT(L"PROMPT", { S(8), S(110), S(200), S(120) }, MUTED2, fXs, 0, false);
+    card({ R.framePrompt.left + S(3), R.framePrompt.top + S(2), R.framePrompt.right - S(3), R.framePrompt.bottom - S(2) }, BG2, (REAL)S(5), LINE, 1);
+    TXT(L"LYRICS  (empty = auto)", { S(8), S(166), S(340), S(176) }, MUTED2, fXs, 0, false);
+    card({ R.frameLyric.left + S(3), R.frameLyric.top + S(2), R.frameLyric.right - S(3), R.frameLyric.bottom - S(2) }, BG2, (REAL)S(5), LINE, 1);
+
+    // ===== OPTIONS =====
+    TXT(L"OPTIONS", { S(8), S(228), S(200), S(238) }, MUTED2, fXs, 0, false);
+    auto check = [&](const RECT& r, const wchar_t* label, bool on) {
+        pill(r, on ? RGB(20, 40, 52) : CARD2, on ? CYAN : LINE, 1);
+        // little indicator dot
+        int dy = (r.top + r.bottom) / 2;
+        SolidBrush db(v2c(on ? CYAN : MUTED2));
+        gfx.FillEllipse(&db, (REAL)(r.left + S(6)), (REAL)(dy - S(2.5)), (REAL)S(5), (REAL)S(5));
+        TXT(label, { r.left + S(14), r.top, r.right - S(4), r.bottom }, on ? TEXT : MUTED, fXs, 0, false);
+    };
+    check(R.think, L"THINKING", g_aceThink);
+    check(R.instr, L"INSTRUMENTAL", g_aceInstr);
+    check(R.ramCache, L"RAM CACHE", g_aceRamCache != 0);
+    check(R.freeIdle, L"FREE IDLE", g_aceFreeIdle != 0);
+    check(R.orch, L"ORCH", g_aceOrch != 0);
+    auto optbtn = [&](const RECT& r, const wchar_t* label, int id, bool active, COLORREF col) {
+        bool hov = (g_aceHov == id);
+        pill(r, hov ? CARD2 : CARD, active ? col : LINE, 1);
+        TXT(label, r, active ? WHITE : (hov ? TEXT : MUTED), fXs, 1, false);
+    };
+    { wchar_t b[64]; swprintf(b, 64, L"DUR %s", ACE_DURS[g_aceDurIdx]);
+      optbtn(R.durBtn, b, AH_DUR, false, INDIGO); }
+    { wchar_t b[64]; swprintf(b, 64, L"OFF %s", ACE_OFFS[g_aceOffIdx]);
+      optbtn(R.offBtn, b, AH_OFF, false, INDIGO); }
+    optbtn(R.remixBtn, g_aceRemixSrc.empty() ? L"REMIX" : L"\u266a REMIX", AH_REMIX, !g_aceRemixSrc.empty(), PINK);
+    if (!g_aceRemixSrc.empty())
+        optbtn(R.remixClr, L"\u2715", AH_REMIX_CLR, false, RED);
+
+    // ===== GENERATE (gradient CTA) + FOLDER / SETUP =====
+    {
+        bool genActive = g_aceAlive && g_aceSt.state == "generating";
+        bool hov = (g_aceHov == AH_GEN);
+        if (genActive) grad(R.gen, PURPLE, PINK, (REAL)S(8), true);
+        else if (hov)  grad(R.gen, INDIGO, PURPLE, (REAL)S(8), true);
+        else           grad(R.gen, INDIGO, PINK, (REAL)S(8), false);
+        TXT(g_aceRemixSrc.empty() ? L"GENERATE" : L"GENERATE \u00b7 REMIX", R.gen, WHITE, fBig, 1, false);
+    }
+    optbtn(R.folder, L"FOLDER", AH_FOLDER, false, INDIGO);
+    optbtn(R.setupBtn, L"SETUP", AH_SETUP, false, INDIGO);
+
+    // ===== status line =====
+    {
+        std::wstring statline;
+        if (!g_aceNote.empty() && GetTickCount() < g_aceNoteUntil) statline = g_aceNote;
+        else {
+            std::wstring state = L"offline";
+            if (g_aceAlive) {
+                const std::string& s2 = g_aceSt.state;
+                if (s2 == "generating") state = L"GENERATING";
+                else if (s2 == "loading") state = L"LOADING MODELS";
+                else if (s2 == "boot") state = L"STARTING";
+                else if (s2 == "idle") state = L"READY";
+                else if (s2 == "error") state = L"ERROR";
+                else state = u8tow(s2.c_str());
+            }
+            statline = state;
+            if (!g_aceSt.desc.empty()) statline += L"  \u00b7  " + u8tow(g_aceSt.desc.c_str());
+            if (g_aceSt.pct > 0) { wchar_t b[16]; swprintf(b, 16, L" %d%%", g_aceSt.pct); statline += b; }
+            if (g_aceSt.vramMb > 0) { wchar_t b[24]; swprintf(b, 24, L" \u00b7 VRAM %dMB", g_aceSt.vramMb); statline += b; }
+            if (!g_aceSt.dit.empty()) statline += L" \u00b7 " + u8tow(g_aceSt.dit.c_str());
+        }
+        TXT(statline.c_str(), R.statusLine, MUTED2, fXs, 0, true);
+    }
+
+    // ===== NOW bar =====
+    {
+        int nq = 0, nd = 0;
+        for (const auto& r : g_aceJobs) { if (r.state == "done") nd++; else if (r.state == "queued") nq++; }
+        const AceJobRow* act = nullptr;
+        for (const auto& r : g_aceJobs) if (r.state == "generating") { act = &r; break; }
+        if (!act) for (const auto& r : g_aceJobs) if (r.state == "queued") { act = &r; break; }
+        bool busy = g_aceAlive && (g_aceSt.state == "generating" || g_aceSt.state == "loading" || g_aceSt.state == "boot");
+        std::wstring state, title; COLORREF scol = MUTED2; wchar_t glyph = L'\u2014'; int pct = 0;
+        if (act && act->state == "generating") { state = L"GENERATING"; glyph = L'\u25b8'; scol = CYAN; title = u8tow(act->text.c_str()); pct = act->pct; }
+        else if (busy && g_aceSt.state == "generating") { state = L"GENERATING"; glyph = L'\u25b8'; scol = CYAN; pct = g_aceSt.pct; title = g_aceSt.desc.empty() ? L"" : u8tow(g_aceSt.desc.c_str()); }
+        else if (busy) { state = L"LOADING"; glyph = L'\u25cc'; scol = AMBER; title = g_aceSt.desc.empty() ? L"loading models\u2026" : u8tow(g_aceSt.desc.c_str()); }
+        else if (act && act->state == "queued") { state = L"IN QUEUE"; glyph = L'\u2022'; scol = AMBER; title = u8tow(act->text.c_str()); }
+        else if (g_aceAlive && g_aceSt.state == "error") { state = L"ERROR"; glyph = L'\u2715'; scol = RED; title = g_aceSt.desc.empty() ? L"last run failed" : u8tow(g_aceSt.desc.c_str()); }
+        else {
+            const AceJobRow* fr = nullptr;
+            for (const auto& r : g_aceJobs) if (r.state == "failed" || r.state == "error") { fr = &r; break; }
+            if (fr) { state = L"FAILED"; glyph = L'\u2715'; scol = RED; title = u8tow(fr->text.c_str()); }
+            else { state = L"IDLE"; title = L"ready \u2014 queue a song with GENERATE"; }
+        }
+        bool active = (state != L"IDLE");
+        card(R.nowBar, active ? CARD2 : CARD, (REAL)S(8), active ? PURPLE : LINE, 1);
+        // gradient left accent
+        { GraphicsPath p; RECT acc = { R.nowBar.left + S(2), R.nowBar.top + S(3), R.nowBar.left + S(5), R.nowBar.bottom - S(3) };
+          v2Round(p, acc, S(1.5f));
+          RectF fr((REAL)acc.left, (REAL)acc.top, (REAL)(acc.right-acc.left), (REAL)(acc.bottom-acc.top));
+          LinearGradientBrush lb(fr, v2c(active ? INDIGO : MUTED2), v2c(active ? PINK : MUTED2), LinearGradientModeVertical);
+          gfx.FillPath(&lb, &p); }
+        std::wstring l1; l1 += glyph; l1 += L"  "; l1 += state; if (!title.empty()) { l1 += L"   "; l1 += title; }
+        TXT(l1.c_str(), { R.nowBar.left + S(10), R.nowBar.top + S(2), R.nowArrow.left - S(6), R.nowBar.top + S(16) }, scol, fSm, 0, true);
+        // progress track (gradient fill)
+        RECT pb = { R.nowBar.left + S(10), R.nowBar.bottom - S(12), R.nowBar.left + S(238), R.nowBar.bottom - S(3) };
+        card(pb, BG, (REAL)S(3), LINE, 1);
+        int pw = pb.right - pb.left - S(2);
+        int fw = pct > 0 ? pw * (pct > 100 ? 100 : pct) / 100 : 0;
+        if (fw > 0) { RECT fr2 = { pb.left + S(1), pb.top + S(1), pb.left + S(1) + fw, pb.bottom - S(1) };
+            GraphicsPath p; v2Round(p, fr2, S(2));
+            RectF frf((REAL)fr2.left, (REAL)fr2.top, (REAL)(fr2.right-fr2.left), (REAL)(fr2.bottom-fr2.top));
+            LinearGradientBrush lb(frf, v2c(CYAN), v2c(PINK), LinearGradientModeHorizontal);
+            gfx.FillPath(&lb, &p); }
+        { wchar_t b[8]; swprintf(b, 8, L"%d%%", pct);
+          TXT(b, { pb.right + S(4), pb.top - S(1), pb.right + S(34), pb.bottom + S(1) }, active ? TEXT : MUTED2, fXs, 0, false); }
+        { wchar_t cb[40]; swprintf(cb, 40, L"%d queued \u00b7 %d done", nq, nd);
+          TXT(cb, { pb.right + S(38), pb.top - S(1), R.nowArrow.left - S(6), pb.bottom + S(1) }, MUTED2, fXs, 2, true); }
+        TXT(g_aceQueueOpen ? L"\u25bc" : L"\u25b6", R.nowArrow, g_aceHov == AH_QUEUE_TOGGLE ? TEXT : MUTED2, fSm, 1, false);
+    }
+
+    // ===== queue rows =====
+    if (g_aceQueueOpen)
+    for (int i = 0; i < 6 && i < (int)g_aceJobs.size(); i++) {
+        const AceJobRow& r = g_aceJobs[i];
+        RECT rr = R.row[i];
+        bool sel = (i == g_aceSel);
+        card(rr, sel ? CARD2 : CARD, (REAL)S(5), sel ? PURPLE : LINE, 1);
+        // state-colored left tick
+        { COLORREF tc = MUTED2;
+          if (r.state == "generating") tc = CYAN; else if (r.state == "queued") tc = AMBER;
+          else if (r.state == "failed" || r.state == "error") tc = RED; else if (r.playable) tc = GREEN;
+          RECT tick = { rr.left + S(3), rr.top + S(3), rr.left + S(5), rr.bottom - S(3) };
+          SolidBrush tb(v2c(tc)); GraphicsPath tp; v2Round(tp, tick, S(1)); gfx.FillPath(&tb, &tp); }
+        std::wstring line; COLORREF col = MUTED;
+        if (r.state == "generating") { wchar_t b[24]; swprintf(b, 24, L"GENERATING %d%%", r.pct); line = std::wstring(L"\u25b8 ") + b + L"  \u00b7  " + u8tow(r.text.c_str()); col = CYAN; }
+        else if (r.state == "queued") { line = L"\u2022 QUEUED  \u00b7  " + u8tow(r.text.c_str()); col = AMBER; }
+        else if (r.state == "failed" || r.state == "error") { line = L"\u2715 FAILED  \u00b7  " + u8tow(r.text.c_str()); col = RED; }
+        else { line = u8tow(r.text.c_str()); col = sel ? TEXT : MUTED; }
+        TXT(line.c_str(), { rr.left + S(9), rr.top, rr.right - S(2), rr.bottom }, col, fXs, 0, true);
+        if (r.playable) {
+            bool isSrc = !g_aceRemixSrc.empty() && r.file == g_aceRemixSrc;
+            auto ab = [&](const RECT& br, const wchar_t* lbl, int id, bool act, COLORREF ac) {
+                bool hov = (g_aceHov == id);
+                pill(br, act ? ac : (hov ? CARD2 : BG), act ? ac : (hov ? LINE : BG), 1);
+                TXT(lbl, br, act ? WHITE : (hov ? TEXT : MUTED2), fXs, 1, false);
+            };
+            ab(R.rowAdd[i],  L"ADD",  AH_ADD0 + i,  false, INDIGO);
+            ab(R.rowPlay[i], L"PLAY", AH_PLAY0 + i, false, INDIGO);
+            ab(R.rowLyr[i],  L"LYR",  AH_LYR0 + i,  false, CYAN);
+            ab(R.rowPrm[i],  L"PRM",  AH_PRM0 + i,  false, CYAN);
+            ab(R.rowSng[i],  L"SNG",  AH_SNG0 + i,  isSrc, PINK);
+        }
+    }
+
+    // ===== bottom: engine + models dir =====
+    {
+        auto eng = [&](const RECT& r, const wchar_t* lbl, int id, bool on) {
+            bool hov = (g_aceHov == id);
+            pill(r, on ? RGB(24, 30, 44) : (hov ? CARD2 : CARD), on ? CYAN : LINE, 1);
+            TXT(lbl, r, on ? TEXT : MUTED2, fXs, 1, false);
+        };
+        eng(R.engPy, L"PY", AH_ENGPY, g_aceEngine == 0);
+        eng(R.engCpp, L"C++", AH_ENGCPP, g_aceEngine == 1);
+        TXT(g_aceModelsDir.c_str(), R.modelsTxt, MUTED2, fXs, 0, true);
+    }
+
+    // ===== model setup overlay (fancy) =====
+    {
+        DlSnap ds = dlSnapshot();
+        if (ds.active || g_aceMissing || g_aceWizForced) {
+            RECT panel = { S(4), S(28), cw - S(4), cr.bottom - S(8) };
+            card(panel, BG2, (REAL)S(9), PURPLE, 1);
+            TXT(L"MODEL SETUP", R.wizTitle, TEXT, fBig, 0, false);
+            auto sect2 = [&](const RECT& rr, const wchar_t* t) { TXT(t, rr, MUTED, fXs, 0, false); };
+            auto pathl = [&](const RECT& rr, const std::wstring& pth) { TXT(pth.empty() ? L"..." : pth.c_str(), rr, MUTED2, fXs, 0, true); };
+            sect2(R.wizPyLbl, L"PY ENGINE  (fast / quality tiers)");
+            pathl(R.wizPyPath, g_aceModelsDir);
+            auto wb = [&](const RECT& r, const wchar_t* lbl, int id, bool act) {
+                bool hov = (g_aceHov == id);
+                pill(r, act ? RGB(24,30,44) : (hov ? CARD2 : CARD), act ? CYAN : LINE, 1);
+                TXT(lbl, r, act ? TEXT : MUTED, fXs, 1, false);
+            };
+            wb(R.wizFolder, L"LOCATE", AH_WFOLDER, false);
+            wb(R.wizFast, L"DOWNLOAD FAST", AH_WFAST, ds.active);
+            wb(R.wizQual, L"DOWNLOAD QUALITY", AH_WQUAL, ds.active);
+            sect2(R.wizOnnxLbl, L"C++ ENGINE  (ONNX internal)");
+            pathl(R.wizOnnxPath, g_aceOnnxDir);
+            wb(R.wizLocOnnx, L"LOCATE", AH_WLOC_ONNX, false);
+            wb(R.wizDlOnnx, L"DOWNLOAD C++", AH_WDL_ONNX, ds.active);
+            {
+                std::wstring stat; COLORREF sc = TEXT;
+                if (ds.active) { wchar_t b[192]; swprintf(b, 192, L"downloading %s  %d%%", wtou8(ds.target).c_str(), ds.pct); stat = b; }
+                else if (!ds.err.empty()) { stat = L"error: " + ds.err; sc = RED; }
+                else { stat = (g_aceMissing ? L"PY: missing models" : std::wstring(L"PY: ready")) + L"      C++: " + (g_aceOnnxReport.empty() ? std::wstring(L"...") : g_aceOnnxReport); }
+                TXT(stat.c_str(), R.wizStatus, sc, fXs, 0, true);
+                if (ds.active) {
+                    std::wstring note = ds.currentFile;
+                    if (ds.bytesTotal > 0) { wchar_t b[96]; swprintf(b, 96, L"   %lld / %lld MB", ds.bytesDone/1048576, ds.bytesTotal/1048576); note += b; }
+                    TXT(note.c_str(), R.wizNote, MUTED2, fXs, 0, true);
+                }
+            }
+            card(R.wizProg, BG, (REAL)S(3), LINE, 1);
+            if (ds.active && ds.bytesTotal > 0) {
+                int pw3 = R.wizProg.right - R.wizProg.left - 4;
+                int fw3 = (int)((long long)pw3 * ds.bytesDone / ds.bytesTotal);
+                if (fw3 > 0) { RECT fr3 = { R.wizProg.left+2, R.wizProg.top+2, R.wizProg.left+2+fw3, R.wizProg.bottom-2 };
+                    GraphicsPath p; v2Round(p, fr3, S(2));
+                    RectF frf((REAL)fr3.left,(REAL)fr3.top,(REAL)(fr3.right-fr3.left),(REAL)(fr3.bottom-fr3.top));
+                    LinearGradientBrush lb(frf, v2c(CYAN), v2c(PINK), LinearGradientModeHorizontal);
+                    gfx.FillPath(&lb, &p); }
+            }
+            wb(R.wizCancel, ds.active ? L"CANCEL" : L"CLOSE", AH_WCANCEL, false);
+        }
+    }
+}
+
 static LRESULT CALLBACK AceProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
     case WM_CREATE: {
@@ -6085,6 +6492,11 @@ static LRESULT CALLBACK AceProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         return 0;
     case WM_CTLCOLOREDIT: {
         HDC dc = (HDC)wParam;
+        if (g_aceUiV2) {   // V2: dark input wells to match the fancy theme
+            SetTextColor(dc, RGB(238, 241, 247));
+            SetBkColor(dc, RGB(13, 16, 23));
+            return (LRESULT)brushFor(RGB(13, 16, 23));
+        }
         SetTextColor(dc, theme::TEXT);
         SetBkColor(dc, theme::LED_BG);
         return (LRESULT)brushFor(theme::LED_BG);
@@ -6123,7 +6535,7 @@ static LRESULT CALLBACK AceProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         // header buttons live inside the drag strip - they must win
         POINT cl = { sp.x - wr.left, sp.y - wr.top };
         AceRects R; aceRects(R);
-        if (PtInRect(&R.xClose, cl) || PtInRect(&R.xMax, cl)) return HTCLIENT;
+        if (PtInRect(&R.xClose, cl) || PtInRect(&R.xMax, cl) || PtInRect(&R.v2Btn, cl)) return HTCLIENT;
         if (sp.y >= wr.top && sp.y < wr.top + S(16) && sp.x >= wr.left && sp.x < wr.right)
             return HTCAPTION;
         return HTCLIENT;
@@ -6132,7 +6544,7 @@ static LRESULT CALLBACK AceProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         onSatelliteMoved(hwnd);
         return DefWindowProcW(hwnd, msg, wParam, lParam);
     case WM_PRINTCLIENT:
-        acePaintAll((HDC)wParam);  // offscreen capture (PrintWindow) — z-order independent
+        if (g_aceUiV2) acePaintAllV2((HDC)wParam); else acePaintAll((HDC)wParam);  // offscreen capture (PrintWindow) — z-order independent
         return 0;
     case WM_PAINT: {
         PAINTSTRUCT ps;
@@ -6151,7 +6563,7 @@ static LRESULT CALLBACK AceProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             s_mw = cr2.right; s_mh = cr2.bottom;
             SelectObject(s_mdc, s_mbmp);
         }
-        acePaintAll(s_mdc);
+        if (g_aceUiV2) acePaintAllV2(s_mdc); else acePaintAll(s_mdc);
         BitBlt(dc, 0, 0, cr2.right, cr2.bottom, s_mdc, 0, 0, SRCCOPY);
         EndPaint(hwnd, &ps);
         return 0;
