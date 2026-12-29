@@ -152,10 +152,25 @@ void stopWorker() {
     DeleteFileW((jobsDir() + L"\\worker.pid").c_str());
 }
 
+// PY-worker-specific liveness for startWorker. workerAlive() ALSO counts the
+// in-process C++ engine's status.json heartbeat (a shared file) - correct for
+// the UI LED, but wrong here: it suppresses the worker that instrumental /
+// no-lyrics / remix jobs need whenever a C++ job happens to be generating,
+// leaving those jobs stuck in incoming/ forever. Here we only check whether the
+// PYTHON worker is our live child; an orphan is reaped by stopWorker() below and
+// replaced with a fresh spawn (so updated worker.py code always runs).
+static bool pyWorkerAlive() {
+    if (!g_hProc) return false;
+    if (WaitForSingleObject(g_hProc, 0) == WAIT_OBJECT_0) {
+        CloseHandle(g_hProc); g_hProc = nullptr; g_procId = 0; return false;
+    }
+    return true;
+}
+
 bool startWorker(std::string* err) {
     if (err) err->clear();
     ensureDirs();
-    if (workerAlive()) return true;
+    if (pyWorkerAlive()) return true;
     stopWorker();  // dead handle and/or orphan lock holder
 
     std::wstring py = pythonExe(), wk = workerPy();
