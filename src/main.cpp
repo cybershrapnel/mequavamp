@@ -52,7 +52,7 @@ enum Widget { W_NONE = 0, W_PREV, W_PLAY, W_PAUSE, W_STOP, W_NEXT, W_SHUF, W_REP
 enum {
     ID_PLAYPAUSE = 1001, ID_STOP, ID_PREV, ID_NEXT, ID_ADDF, ID_ADDD,
     ID_SHUFC, ID_REPC, ID_VIZM, ID_LSTM, ID_EQM, ID_ARTM, ID_GHK, ID_EXIT,
-    ID_LADD, ID_LDIR, ID_LDEL, ID_LCLR, ID_LSAVE, ID_LLOAD, ID_SKNM, ID_MAGM, ID_ACEM, ID_UISCM,
+    ID_LADD, ID_LDIR, ID_LDEL, ID_LCLR, ID_LSAVE, ID_LLOAD, ID_LLATENT, ID_SKNM, ID_MAGM, ID_ACEM, ID_UISCM,
     ID_WEBM, ID_WEBLIBM, ID_WEBGENM, ID_WVIZM, ID_DRPM
 };
 
@@ -123,6 +123,8 @@ static void plSave();
 static void plLoadFrom(const std::wstring& path);
 static void updateListCaption();
 static void addFilesDialog();
+static void aceTakePlay(int row);
+static void aceUseAsLatentBase();
 static void addFolderDialog();
 static void loadPlaylistDialog();
 static void toggleShuffle();
@@ -1854,6 +1856,7 @@ static void drawPlayer(HDC target) {
     std::wstring trackText;
     if (!g.errMsg.empty() && GetTickCount() < g.errUntil) trackText = g.errMsg;
     else if (g.cur >= 0 && g.cur < (int)g.pl.size()) trackText = g.pl[g.cur].display;
+    else if (g.engine.hasTrack()) trackText = baseNameNoExt(g.engine.currentPath());
     else if (!g.pl.empty()) trackText = L"— playlist ready —";
     else trackText = L"add tracks, then press play";
 
@@ -2866,6 +2869,18 @@ static LRESULT CALLBACK ListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_RBUTTONUP: {
         POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        // select the right-clicked row so the menu actions target it
+        {
+            RECT cr; GetClientRect(hwnd, &cr);
+            int listH = cr.bottom - btnBarH() - hdrH();
+            if (pt.y >= hdrH() && pt.y < hdrH() + listH) {
+                int idx = g.listTop + (pt.y - hdrH()) / rowH();
+                if (idx >= 0 && idx < (int)g.pl.size() && idx != g.sel) {
+                    g.sel = idx;
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+            }
+        }
         ClientToScreen(hwnd, &pt);
         HMENU m = CreatePopupMenu();
         AppendMenuW(m, MF_STRING, ID_LADD, L"Add &File...");
@@ -2876,6 +2891,8 @@ static LRESULT CALLBACK ListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(m, MF_STRING, ID_LSAVE, L"&Save Playlist");
         AppendMenuW(m, MF_STRING, ID_LLOAD, L"&Load Playlist...");
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(m, MF_STRING, ID_LLATENT, L"Use as &latent base (remix)");
         int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, nullptr);
         DestroyMenu(m);
         switch (cmd) {
@@ -2885,6 +2902,7 @@ static LRESULT CALLBACK ListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case ID_LCLR: clearPlaylist(); break;
         case ID_LSAVE: plSave(); setErrMsg(L"playlist saved"); break;
         case ID_LLOAD: loadPlaylistDialog(); break;
+        case ID_LLATENT: aceUseAsLatentBase(); break;
         }
         return 0;
     }
@@ -5161,6 +5179,42 @@ static void aceTakeAdd(int row, bool play) {
     InvalidateRect(g.hPlayer, nullptr, FALSE);
 }
 
+// PLAY = preview WITHOUT adding to the playlist (that is what ADD is for).
+static void aceTakePlay(int row) {
+    if (row < 0 || row >= (int)g_aceJobs.size()) return;
+    const AceJobRow& r = g_aceJobs[row];
+    if (!r.playable || r.file.empty()) return;
+    // already in the playlist? play it from there, keeping the selection in sync
+    for (int i = 0; i < (int)g.pl.size(); i++) {
+        if (_wcsicmp(g.pl[i].path.c_str(), r.file.c_str()) == 0) {
+            g.sel = i;
+            playIndex(i);
+            InvalidateRect(g.hPlayer, nullptr, FALSE);
+            if (g.listVisible && g.hList) InvalidateRect(g.hList, nullptr, FALSE);
+            return;
+        }
+    }
+    // not in the playlist: one-shot preview straight through the engine
+    if (!g.engine.ready()) { setErrMsg(L"no audio device"); return; }
+    if (g.engine.loadAndPlay(r.file, 0.0)) {
+        g.cur = -1;   // a preview, not a playlist track
+        setCaptionForTrack();
+        aceNote("previewing (not added): " + wtou8(baseNameNoExt(r.file.c_str()).c_str()));
+        InvalidateRect(g.hPlayer, nullptr, FALSE);
+    } else {
+        setErrMsg(L"cannot play: " + baseNameNoExt(r.file.c_str()));
+    }
+}
+
+// Playlist right-click: use the selected track as the remix base latent
+// (same as the studio's SNG button). The next GENERATE covers it (PY engine).
+static void aceUseAsLatentBase() {
+    if (g.sel < 0 || g.sel >= (int)g.pl.size()) { setErrMsg(L"select a track first"); return; }
+    g_aceRemixSrc = g.pl[g.sel].path;
+    setErrMsg(L"latent base: " + baseNameNoExt(g_aceRemixSrc) + L"  -  open AceStep Studio, GENERATE to remix");
+    if (g.hAce) InvalidateRect(g.hAce, nullptr, FALSE);
+}
+
 // Generic folder browse — returns the picked path (empty on cancel/fail).
 static std::wstring aceBrowseFolder(HWND owner, const wchar_t* title, const std::wstring& current) {
     IFileOpenDialog* dlg = nullptr;
@@ -5464,7 +5518,7 @@ static void aceClick(int h) {
             break;
         }
         if (h >= AH_ADD0 && h < AH_PLAY0) { aceTakeAdd(h - AH_ADD0, false); break; }
-        if (h >= AH_PLAY0 && h < AH_PLAY0 + 6) { aceTakeAdd(h - AH_PLAY0, true); break; }
+        if (h >= AH_PLAY0 && h < AH_PLAY0 + 6) { aceTakePlay(h - AH_PLAY0); break; }
         if (h >= AH_LYR0 && h < AH_PRM0) { aceTakeReuse(h - AH_LYR0, 0); break; }
         if (h >= AH_PRM0 && h < AH_SNG0) { aceTakeReuse(h - AH_PRM0, 1); break; }
         if (h >= AH_SNG0 && h < AH_SNG0 + 6) { aceTakeReuse(h - AH_SNG0, 2); break; }
@@ -6060,7 +6114,7 @@ static LRESULT CALLBACK AceProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
         AceRects R; aceRects(R);
         int h = aceHitAt(pt, R);
-        if (h >= AH_ROW0 && h < AH_ADD0) aceTakeAdd(h - AH_ROW0, true);
+        if (h >= AH_ROW0 && h < AH_ADD0) aceTakePlay(h - AH_ROW0);
         return 0;
     }
     case WM_NCHITTEST: {
