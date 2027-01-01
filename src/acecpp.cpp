@@ -310,6 +310,12 @@ void runQueue() {
             setStatus("error", 0, rerr);
         }
         if (heldLock) gpuRelease();
+        static std::string s_loggedWhy;
+        std::string whyNow = kernel::gpuWhy();
+        if (whyNow != s_loggedWhy) {
+            s_loggedWhy = whyNow;
+            if (!whyNow.empty()) logLine(L"ace: GPU compute fell back to CPU - " + a2wL(whyNow.c_str()));
+        }
         {
             std::lock_guard<std::mutex> lk(g_qmtx);
             g_cur = { false, QJob() };

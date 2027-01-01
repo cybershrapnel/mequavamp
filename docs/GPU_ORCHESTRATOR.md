@@ -73,7 +73,7 @@ to wait. MEQUAVAMP writes `mequavamp.json` ~1.6×/s:
 ```json
 {
   "ts": 1798456800,
-  "engine": "python",          // "python" (ACE-Step worker, GPU) | "internal" (C++ DiT, CPU)
+  "engine": "python",          // "python" (ACE-Step worker, GPU) | "internal" (C++ DiT, GPU or CPU)
   "hold": false,               // queue paused by orchestrator
   "depth": 1,                  // jobs waiting/running
   "queue": [ { "id": "...", "state": "generating", "pct": 42, "caption": "..." } ],
@@ -162,6 +162,8 @@ release_gpu():
 - **App (`src/main.cpp`)** — the publisher/hub. The poller reads `gpu-owner.json`
   + the holder's `<app>.json`, folds them into `orchestrator.json` (and the shared
   `mequavamp.json`) as `gpu_owner` / `peer`, and serves them via `/api/orch`.
-- **Note** — MEQUAVAMP's *internal* C++ engine is CPU-only (ONNX Runtime CPU) and
-  never contends for the GPU, so it does not take the lock. Only the PY worker
-  (ACE-Step on CUDA) does.
+- **Note** — both GPU users take the lock: the PY worker (`ace/worker.py`) and the
+  internal C++ engine. `src/acecpp.cpp` ports the same acquire / refresh / release /
+  wait-for-turn protocol in C++ (240 s TTL, 1800 s force-take, honors cancel + hold,
+  heartbeats `state:"waiting_gpu"` while queued). C++ runs that fell back to CPU never
+  contend, so they skip the lock entirely.

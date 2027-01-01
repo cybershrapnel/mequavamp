@@ -68,8 +68,9 @@ the full LM + DiT pipeline, acquires the GPU through the orchestrator, and write
 
 **C++ engine** — `main.cpp` calls `acecpp` in-process: HF-exact tokenizer → fp32 condition
 encoder → DiT steps (per-step DCW) → VAE → −1 dBFS normalize → WAV. No Python at runtime.
-It is parity-verified against the real pipeline (audio corr **1.000000**, rel 7.5e-6) and
-runs on CPU, so it never contends for the GPU. Its v1 is DiT-only: it conditions on lyric
+It is parity-verified against the real pipeline (audio corr **1.000000**, rel 7.5e-6;
+GPU vs CPU same-seed **0.999986**) and runs on the **GPU (CUDA EP) by default**, falling
+back to CPU automatically when CUDA can't initialize. Its v1 is DiT-only: it conditions on lyric
 *text*, requires non-empty lyrics, and refuses instrumentals (those route to PY). See
 [AGENT_PROTOCOL.md](../AGENT_PROTOCOL.md) for the full command surface and parity notes.
 

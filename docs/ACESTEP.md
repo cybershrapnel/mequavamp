@@ -15,13 +15,19 @@ file-based job queue: the studio writes a job, the worker processes it and write
 reference path and the only one that handles **instrumentals** and **lyric-free**
 generation end to end (its LM does the heavy lifting).
 
-### Internal C++ engine — ONNX Runtime, CPU
+### Internal C++ engine — ONNX Runtime, GPU or CPU
 
 `src/acecpp.cpp` runs generation **in-process** (no Python at runtime) via ONNX Runtime:
 HF-exact tokenizer → fp32 condition encoder → DiT steps with per-step DCW → VAE →
-−1 dBFS normalize → WAV. It runs on **CPU**, so it never contends for the GPU, and it is
-**parity-verified** against the real pipeline (seed 42, turbo 2B, 10 s): **audio corr
-1.000000, rel 7.5e-6**, all 8 DiT steps matching ~1e-6.
+−1 dBFS normalize → WAV. It runs on the **GPU (CUDA EP) by default**; if CUDA can't initialize (missing provider,
+driver, or OOM on a busy card) the whole session cycle falls back to **CPU** with the
+reason recorded (agent `cppgpu`, SETUP status line). It is **parity-verified** against
+the real pipeline (seed 42, turbo 2B, 10 s): **audio corr 1.000000, rel 7.5e-6**, all
+8 DiT steps matching ~1e-6; GPU vs CPU on the same seed measures **corr 0.999986**
+(cuBLAS/cuDNN reduction order + TF32-level noise). The device toggles in SETUP
+(**COMPUTE: GPU/CPU**; ini `AceCppGpu`, default 1 = GPU) and the CUDA runtime DLLs
+(cuBLAS/cuDNN/cuFFT) are picked up from the ACE-Step venv's `torch\lib` (ini
+`AceTorchLib`) — no system-wide CUDA install needed.
 
 Its **v1 is DiT-only**: it conditions on lyric *text*, so it requires non-empty `lyrics`
 and **refuses instrumentals** (those route to the PY engine). It also enforces the DiT's
@@ -93,7 +99,8 @@ over-long lyrics+prompt up front with an actionable message instead of crashing.
   belongs to other apps; the next generation reloads (instant with RAM CACHE on).
 - **Orchestrator** (`AceOrch`): publish queue/VRAM state and yield to a live GPU peer —
   see [GPU_ORCHESTRATOR.md](GPU_ORCHESTRATOR.md). The PY worker acquires/refreshes/releases
-  the GPU lock around each job; the internal C++ engine never takes the lock (CPU-only).
+  the GPU lock around each job — and so does the internal C++ engine now (its CUDA EP
+  runs are lock-aware; CPU-fallback runs never contend and skip the lock).
 
 ## Output
 

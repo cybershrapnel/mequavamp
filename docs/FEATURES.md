@@ -55,7 +55,7 @@ Two interchangeable engines behind one studio (switch per generation):
 | | PY worker | Internal C++ engine |
 |---|---|---|
 | Backend | ACE-Step-1.5 (Python, CUDA) | ONNX Runtime DiT + tokenizer |
-| Hardware | GPU (orchestrated) | CPU |
+| Hardware | GPU (orchestrated) | GPU (CUDA EP, default) / CPU fallback |
 | Pipeline | full LM + DiT | DiT-only (conditions on lyric text) |
 | Parity | reference | corr **1.000000** vs Python |
 
@@ -63,6 +63,9 @@ Two interchangeable engines behind one studio (switch per generation):
   (`_N` suffix, never overwrites).
 - **Instrumentals** just work (forces the model's `[Instrumental]` marker on PY; the C++
   engine routes instrumentals to PY).
+- **COMPUTE: GPU/CPU** — the C++ engine runs on CUDA by default and falls back to CPU
+  automatically when the card can't take it; toggle it in SETUP (all UI modes) or via
+  the agent (`cppgpu`).
 - **Remix / base-latent:** reuse any finished take as the source latent (`task_type=cover`,
   `src_audio`), with cover strength / repaint range.
 - **Dynamic durations** (T = duration × 25; guarded minimum), BPM, key scale, seed, steps,
@@ -131,6 +134,8 @@ Full detail: [LTX_INTEGRATION.md](LTX_INTEGRATION.md).
 | `WebOn` `WebPort` `WebHost` `WebLib` `WebGen` | web server toggle, port, bind host, library/generator gating |
 | `AceVisible` | ACE Studio open on launch |
 | `AceEngine` | generation engine (Python worker vs internal C++) |
+| `AceCppGpu` | C++ engine compute device: 1 = GPU (CUDA, default), 0 = CPU |
+| `AceTorchLib` | folder with the CUDA runtime DLLs (default: ACE-Step venv `torch\lib`) |
 | `AceRamCache` | keep/warm models in system RAM |
 | `AceFreeIdle` | free model memory when the queue drains |
 | `AceOrch` | publish/obey the GPU orchestrator |

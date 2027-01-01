@@ -34,7 +34,7 @@ visualizer — plus a built-in AI studio and the extras below:
   the transition swaps voices with no teardown gap (measured < 150 ms, typically
   ~30 ms).
 - **AI music generation, built in.** Generate whole tracks from a text prompt with
-  **ACE-Step-1.5** — either through the Python/CUDA worker or a **native C++ engine**
+  **ACE-Step-1.5** — either through the Python/CUDA worker or a **native C++ engine** (GPU by default)
   (ONNX Runtime) that runs on CPU with bit-for-bit parity against the reference.
 - **A music-video pipeline.** Every finished track gets an **LTX** button that stages
   it straight into **ltx-strata** for full music-video generation — no file juggling.
@@ -76,8 +76,8 @@ Two engines, one studio — switchable per generation:
 | | **PY worker** | **Internal C++ engine** |
 |---|---|---|
 | Backend | ACE-Step-1.5 (Python, CUDA) | ONNX Runtime (DiT + tokenizer) |
-| Hardware | GPU | CPU (GPU-orchestrated when shared) |
-| Quality | full LM + DiT pipeline | parity-verified vs Python (**corr 1.000000**) |
+| Hardware | GPU | GPU (CUDA EP, default) with automatic CPU fallback |
+| Quality | full LM + DiT pipeline | parity-verified vs Python (**corr 1.000000**); GPU↔CPU same-seed **0.999986** |
 | Models | 2B (fast) / 4B (quality) | exported ONNX, self-downloading |
 
 - **Instrumentals** just work (the studio forces the model's instrumental marker).
@@ -191,6 +191,9 @@ shipped years of features this doesn't have (yet):
   no internet radio.
 - **AI generation is a big download** — ACE-Step models are multi-GB; the C++
   ONNX engine set is ~14 GB. Both download in-app.
+- **GPU generation shares the card** — the C++ engine takes the orchestrator lock
+  like the PY worker; on a saturated GPU it waits its turn, and if CUDA can't allocate
+  it falls back to CPU automatically (reason shown in SETUP / agent `cppgpu`).
 - **Known bug:** launching a second instance while one is already running can
   crash instead of focusing the existing window.
 

@@ -9,7 +9,7 @@ internal C++ generation engine. The canonical build is `build.bat`; it produces 
 | Need | Used for | Notes |
 |---|---|---|
 | **MSYS2 ucrt64** (`g++`, `windres`) | compiler + resource compiler | `C:\msys64\ucrt64\bin` must be on PATH |
-| **ONNX Runtime C++ 1.32.0** | internal C++ engine | headers + `onnxruntime.dll`; default location `J:\AceStep\ort\onnxruntime-win-x64-1.32.0` |
+| **ONNX Runtime C++ 1.32.0** | internal C++ engine | headers + `onnxruntime.dll` + CUDA provider DLLs; default location `J:\AceStep\ort\onnxruntime-win-x64-gpu_cuda12-1.32.0` |
 | **Python venv (ACE-Step)** | the PY generation worker | e.g. `J:\AceStep\ACE-Step-1.5\.venv`; only needed for PY-engine generation |
 | **CUDA** (optional) | PY worker on GPU | the C++ engine runs on CPU and needs none of this |
 
@@ -23,14 +23,15 @@ build.bat
 ```
 
 That runs `windres` (icon → `res/app_res.o`), compiles every translation unit including
-`src/kernel/*.cpp`, links against ONNX Runtime, and copies `onnxruntime.dll` next to the
-exe. Point it at a different ONNX Runtime by editing the `ORT=` line at the top.
+`src/kernel/*.cpp`, links against ONNX Runtime, and copies `onnxruntime.dll` + the CUDA provider DLLs
+next to the exe. The CUDA runtime (cuBLAS/cuDNN/cuFFT) is loaded at runtime from the
+ACE-Step venv's `torch\lib` (ini `AceTorchLib`) — no system-wide CUDA install needed. Point it at a different ONNX Runtime by editing the `ORT=` line at the top.
 
 ## Manual build
 
 ```bash
 export PATH="/c/msys64/ucrt64/bin:$PATH"
-ORT=J:/AceStep/ort/onnxruntime-win-x64-1.32.0
+ORT=J:/AceStep/ort/onnxruntime-win-x64-gpu_cuda12-1.32.0
 windres res/app.rc -O coff -o res/app_res.o
 g++ -std=gnu++17 -O2 -Wall -DUNICODE -D_UNICODE -municode \
   -Iminimp3 -Isrc -I"$ORT/include" \
@@ -57,7 +58,7 @@ four next to `mequavamp.exe`:
 | `libgcc_s_seh-1.dll` | `C:\msys64\ucrt64\bin` |
 | `libstdc++-6.dll` | `C:\msys64\ucrt64\bin` |
 | `libwinpthread-1.dll` | `C:\msys64\ucrt64\bin` |
-| `onnxruntime.dll` | `%ORT%\lib` (`build.bat` copies it) |
+| `onnxruntime.dll`, `onnxruntime_providers_cuda.dll`, `onnxruntime_providers_shared.dll` | `%ORT%\lib` (`build.bat` copies them) |
 
 The three MinGW runtime DLLs are **not** copied by `build.bat` — copy them yourself (or
 link statically). The **release zip bundles all four**, which is why a release-extracted
