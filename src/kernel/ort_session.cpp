@@ -1,8 +1,55 @@
 // MEQUAVAMP - ORT session wrapper implementation.
 #include "kernel/ort_session.h"
 #include <mutex>
+#include <atomic>
+#include <string>
+#include <windows.h>
 
 namespace kernel {
+
+namespace {
+enum GpuState { GS_UNRESOLVED = 0, GS_GPU = 1, GS_CPU = 2 };
+std::atomic<bool> g_useGpu{false};
+std::atomic<int> g_gpuState{GS_UNRESOLVED};
+std::mutex g_gpuMtx;
+std::string g_gpuWhy;
+std::wstring g_torchLib;
+std::atomic<bool> g_torchPathDone{false};
+
+// cublas/cudart/cudnn ship inside torch's lib dir (the ACE-Step venv); ORT
+// loads the CUDA provider DLL on demand, so prepending that dir to PATH
+// before the first probe is all the GPU runtime the app needs.
+void ensureTorchPath() {
+    bool expected = false;
+    if (!g_torchPathDone.compare_exchange_strong(expected, true)) return;
+    std::wstring dir;
+    { std::lock_guard<std::mutex> lk(g_gpuMtx); dir = g_torchLib; }
+    if (dir.empty() || GetFileAttributesW(dir.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+    wchar_t cur[8192] = L"";
+    DWORD n = GetEnvironmentVariableW(L"PATH", cur, 8191);
+    if (n == 0 || n >= 8191) return;   // PATH unreadable - leave it alone
+    SetEnvironmentVariableW(L"PATH", (dir + L";" + std::wstring(cur, n)).c_str());
+}
+}  // namespace
+
+void setUseGpu(bool on) {
+    std::lock_guard<std::mutex> lk(g_gpuMtx);
+    g_useGpu = on;
+    g_gpuState = GS_UNRESOLVED;
+    g_gpuWhy.clear();
+}
+bool useGpu() { return g_useGpu.load(); }
+bool gpuActive() { return g_gpuState.load() == GS_GPU; }
+std::string gpuWhy() { std::lock_guard<std::mutex> lk(g_gpuMtx); return g_gpuWhy; }
+void gpuResolutionReset() {
+    std::lock_guard<std::mutex> lk(g_gpuMtx);
+    g_gpuState = GS_UNRESOLVED;
+    g_gpuWhy.clear();
+}
+void setTorchLibDir(const std::wstring& dir) {
+    std::lock_guard<std::mutex> lk(g_gpuMtx);
+    g_torchLib = dir;
+}
 
 Ort::Env& ortEnv() {
     static Ort::Env* env = nullptr;
@@ -16,23 +63,56 @@ Ort::Env& ortEnv() {
 OrtSession::~OrtSession() = default;
 
 bool OrtSession::load(const std::wstring& path, int intraOpThreads, std::string* err) {
-    try {
-        Ort::SessionOptions so;
-        so.SetExecutionMode(ORT_SEQUENTIAL);  // deterministic, predictable memory
-        so.SetGraphOptimizationLevel(ORT_ENABLE_EXTENDED);
-        if (intraOpThreads > 0) so.SetIntraOpNumThreads(intraOpThreads);
-        sess_ = std::make_unique<Ort::Session>(ortEnv(), path.c_str(), so);
-        path_ = path;
-        return true;
-    } catch (const Ort::Exception& e) {
-        if (err) *err = std::string("ORT load failed: ") + e.what();
-        return false;
-    } catch (const std::exception& e) {
-        if (err) *err = e.what();
-        return false;
+    // Device resolution: the first load of a cycle probes CUDA when the user
+    // wants GPU; the outcome pins every session in the cycle (all-or-nothing -
+    // a running chain never mixes EPs; a mid-cycle GPU failure fails the job
+    // loudly and the NEXT cycle runs clean on CPU).
+    for (int attempt = 0; attempt < 2; attempt++) {
+        bool wantGpu = false;
+        if (g_useGpu.load()) {
+            int st = g_gpuState.load();
+            if (st == GS_UNRESOLVED) {
+                ensureTorchPath();
+                {
+                    std::lock_guard<std::mutex> lk(g_gpuMtx);
+                    st = g_gpuState.load();
+                    if (st == GS_UNRESOLVED) g_gpuState = GS_GPU;  // tentative pin
+                }
+            }
+            wantGpu = (g_gpuState.load() == GS_GPU);
+        }
+        try {
+            Ort::SessionOptions so;
+            so.SetExecutionMode(ORT_SEQUENTIAL);  // deterministic, predictable memory
+            so.SetGraphOptimizationLevel(ORT_ENABLE_EXTENDED);
+            if (intraOpThreads > 0) so.SetIntraOpNumThreads(intraOpThreads);
+            if (wantGpu) {
+                OrtCUDAProviderOptions cpo;  // C++ ctor fills ORT's defaults
+                cpo.device_id = 0;
+                so.AppendExecutionProvider_CUDA(cpo);
+            }
+            sess_ = std::make_unique<Ort::Session>(ortEnv(), path.c_str(), so);
+            path_ = path;
+            return true;
+        } catch (const Ort::Exception& e) {
+            if (wantGpu) {
+                // provider missing / CUDA init failed / OOM: fall the whole
+                // cycle back to CPU and retry once on the same session.
+                std::lock_guard<std::mutex> lk(g_gpuMtx);
+                g_gpuState = GS_CPU;
+                g_gpuWhy = e.what();
+                continue;
+            }
+            if (err) *err = std::string("ORT load failed: ") + e.what();
+            return false;
+        } catch (const std::exception& e) {
+            if (err) *err = e.what();
+            return false;
+        }
     }
+    if (err) *err = "ORT load failed";
+    return false;
 }
-
 std::vector<std::string> OrtSession::inputNames() const {
     if (!sess_) return {};
     try { return sess_->GetInputNames(); } catch (...) { return {}; }

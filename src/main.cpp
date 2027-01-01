@@ -180,7 +180,8 @@ enum { AH_NONE = 0, AH_TF, AH_TQ, AH_THINK, AH_INSTR, AH_DUR, AH_OFF, AH_GEN,
        AH_XCLOSE, AH_RAMCACHE, AH_FREEIDLE, AH_ORCH, AH_QUEUE_TOGGLE,
        AH_REMIX, AH_REMIX_CLR, AH_MAX,
        AH_LYR0 = AH_MAX + 1, AH_PRM0 = AH_LYR0 + 6, AH_SNG0 = AH_PRM0 + 6,
-       AH_UITOGL = AH_SNG0 + 6, AH_V3ZIN, AH_V3ZOUT, AH_LTX0 = AH_V3ZOUT + 1 };
+       AH_UITOGL = AH_SNG0 + 6, AH_V3ZIN, AH_V3ZOUT, AH_LTX0 = AH_V3ZOUT + 1,
+       AH_WCOMPUTE = AH_LTX0 + 6 };  // placed after the six LTX row slots
 static int g_aceTier = 0;          // 0 = fast (2B turbo), 1 = quality (4B XL turbo)
 static bool g_aceThink = true;     // use the 5Hz LM (richer results, slower)
 static bool g_aceInstr = false;    // instrumental (no vocals)
@@ -196,7 +197,8 @@ static bool g_aceAlive = false;
 static std::vector<ace::Take> g_aceTakes;
 static volatile LONG g_ltxOk = 0;                 // ltx-strata reachable (probe thread)
 static std::wstring g_ltxHost = L"127.0.0.1";     // ltx-strata host (ini LtxHost)
-static int g_ltxPort = 8791;                       // ltx-strata port (ini LtxPort)
+static int g_ltxPort = 8791;
+static int g_cppGpu = 1;                 // C++ engine compute: 1 = GPU (CUDA, default), 0 = CPU                       // ltx-strata port (ini LtxPort)
 static void aceTakeSendToLtx(int row);
 static std::wstring g_aceNote;     // transient one-line note (errors, queued id)
 static DWORD g_aceNoteUntil = 0;
@@ -1368,6 +1370,7 @@ static void saveSettings() {
     iniSet(L"AceOffload", g_aceOffIdx);
     iniSet(L"AceDur", g_aceDurIdx);
     iniSet(L"AceEngine", g_aceEngine);
+    iniSet(L"AceCppGpu", g_cppGpu);
     iniSet(L"AceRamCache", g_aceRamCache);
     iniSet(L"AceFreeIdle", g_aceFreeIdle);
     iniSet(L"AceOrch", g_aceOrch);
@@ -1483,6 +1486,8 @@ static void loadSettings() {
     g_aceDurIdx = iniGet(L"AceDur", 0);
     g_aceEngine = iniGet(L"AceEngine", 0);
     if (g_aceEngine != 1) g_aceEngine = 0;
+    g_cppGpu = iniGet(L"AceCppGpu", 1);   // GPU is the C++ engine's default device
+    if (g_cppGpu != 0) g_cppGpu = 1;
     g_aceRamCache = iniGet(L"AceRamCache", 0);
     g_aceFreeIdle = iniGet(L"AceFreeIdle", 0);
     g_aceOrch = iniGet(L"AceOrch", 1);
@@ -1501,6 +1506,7 @@ static void loadSettings() {
     g_dockAce = iniGet(L"AceDock", 0);
     ace::setDirs(iniGetStr(L"AceRepo", L""), iniGetStr(L"AceModels", L""), iniGetStr(L"AceOut", L""));
     ace::ensureDirs();
+    acecpp::initCompute();   // C++ engine compute device + torch lib path
 }
 
 static void loadEqSettings() {
@@ -4632,6 +4638,26 @@ static mj::Ptr cmdAimode(const mj::Ptr& cmd) {
     return r;
 }
 
+static mj::Ptr cmdCppGpu(const mj::Ptr& cmd) {
+    if (cmd->find("compute")) {
+        std::string c = cmd->getS("compute");
+        if (c != "gpu" && c != "cpu") return errR("compute must be 'gpu' or 'cpu'");
+        g_cppGpu = (c == "gpu") ? 1 : 0;
+        acecpp::setGpu(g_cppGpu != 0);
+        saveSettings();
+    } else if (cmd->find("gpu")) {
+        g_cppGpu = cmd->getB("gpu", true) ? 1 : 0;
+        acecpp::setGpu(g_cppGpu != 0);
+        saveSettings();
+    }
+    auto r = okR();
+    r->set("compute", mj::string(g_cppGpu ? "gpu" : "cpu"));
+    r->set("active", mj::boolean(acecpp::gpuActive()));
+    r->set("backend", mj::string(acecpp::backend()));
+    if (g_cppGpu && !acecpp::gpuActive()) r->set("why", mj::string(acecpp::gpuWhy()));
+    return r;
+}
+
 static mj::Ptr cmdAcesetup(const mj::Ptr& cmd) {
     auto r = okR();
     if (cmd->find("folder")) {
@@ -4768,6 +4794,7 @@ static mj::Ptr agentExec(const mj::Ptr& cmd) {
     if (c == "web")       return cmdWeb(cmd);
     if (c == "state")     return cmdState(cmd);
     if (c == "aimode")    return cmdAimode(cmd);
+    if (c == "cppgpu")    return cmdCppGpu(cmd);
     if (c == "acesetup")  return cmdAcesetup(cmd);
     if (c == "dropviz")   return cmdDropviz(cmd);
     if (c == "orch")      return cmdOrch(cmd);
@@ -4833,7 +4860,7 @@ struct AceRects {
     RECT prog, statusLine, jobsLbl, modelsTxt, ledTxt, ledBox, xClose, xMax, v2Btn;
     RECT engPy, engCpp, setupBtn;
     RECT wizStatus, wizNote, wizProg, wizFolder, wizFast, wizQual, wizCancel;
-    RECT wizTitle, wizPyLbl, wizPyPath, wizOnnxLbl, wizOnnxPath, wizLocOnnx, wizDlOnnx;
+    RECT wizTitle, wizPyLbl, wizPyPath, wizOnnxLbl, wizOnnxPath, wizLocOnnx, wizDlOnnx, wizCompute;
     RECT titleFrame, framePrompt, frameLyric, nowBar, nowArrow;
     RECT remixBtn, remixClr;
     RECT row[6], rowAdd[6], rowPlay[6], rowLyr[6], rowPrm[6], rowSng[6];
@@ -4889,6 +4916,7 @@ static void aceRects(AceRects& R) {
     R.wizOnnxPath= { S(14),  S(156), S(456), S(172) };
     R.wizLocOnnx = { S(14),  S(176), S(104), S(198) };
     R.wizDlOnnx  = { S(112), S(176), S(244), S(198) };
+    R.wizCompute = { S(252), S(176), S(396), S(198) };
     R.wizStatus  = { S(14),  S(208), S(456), S(224) };
     R.wizProg    = { S(14),  S(226), S(456), S(240) };
     R.wizNote    = { S(14),  S(242), S(456), S(258) };
@@ -4927,6 +4955,9 @@ struct AceRectsV3 {
     RECT resultCard, queueCard, consoleCard, nowBar;
     RECT ramCache, freeIdle, orch;
     RECT row[6], rowAdd[6], rowPlay[6], rowLyr[6], rowPrm[6], rowSng[6], rowLtx[6];
+    RECT wizTitle, wizPyLbl, wizPyPath, wizFolder, wizFast, wizQual;
+    RECT wizOnnxLbl, wizOnnxPath, wizLocOnnx, wizDlOnnx, wizCompute;
+    RECT wizStatus, wizNote, wizProg, wizCancel;
 };
 static void aceRectsV3(AceRectsV3& R) {
     RECT cr; GetClientRect(g.hAce, &cr);
@@ -5002,6 +5033,32 @@ static void aceRectsV3(AceRectsV3& R) {
         R.rowLtx[i]  = { ax, qy, ax + actW, qy + rowH };
         qy += rowH + S3(5);
     }
+    // model-setup overlay: panel below the drag strip, two engine sections
+    // + status/progress, cancel pinned bottom-right (S3-scaled)
+    {
+        RECT panel = { S3(8), S3(46), cw - S3(8), ch - S3(8) };
+        int wx = panel.left + S3(22), ww = (panel.right - panel.left) - S3(44);
+        int wy = panel.top + S3(16);
+        int bw = S3(148), bh = S3(26), bgap = S3(10);
+        R.wizTitle    = { wx, wy, wx + S3(320), wy + S3(26) };  wy += S3(40);
+        R.wizPyLbl    = { wx, wy, wx + ww, wy + S3(15) };       wy += S3(19);
+        R.wizPyPath   = { wx, wy, wx + ww - S3(3 * (bw + bgap)), wy + S3(15) }; wy += S3(19);
+        R.wizFolder   = { wx, wy, wx + bw, wy + bh };
+        R.wizFast     = { wx + bw + bgap, wy, wx + 2 * bw + bgap, wy + bh };
+        R.wizQual     = { wx + 2 * (bw + bgap), wy, wx + 3 * bw + 2 * bgap, wy + bh };
+        wy += bh + S3(16);
+        R.wizOnnxLbl  = { wx, wy, wx + ww, wy + S3(15) };       wy += S3(19);
+        R.wizOnnxPath = { wx, wy, wx + ww - S3(3 * (bw + bgap)), wy + S3(15) }; wy += S3(19);
+        R.wizLocOnnx  = { wx, wy, wx + bw, wy + bh };
+        R.wizDlOnnx   = { wx + bw + bgap, wy, wx + 2 * bw + bgap, wy + bh };
+        R.wizCompute  = { wx + 2 * (bw + bgap), wy, wx + 3 * bw + 2 * bgap, wy + bh };
+        wy += bh + S3(14);
+        R.wizStatus   = { wx, wy, wx + ww, wy + S3(15) };       wy += S3(17);
+        R.wizNote     = { wx, wy, wx + ww, wy + S3(15) };       wy += S3(19);
+        R.wizProg     = { wx, wy, wx + ww, wy + S3(9) };
+        R.wizCancel   = { panel.right - S3(22) - S3(120), panel.bottom - S3(14) - S3(26),
+                          panel.right - S3(22), panel.bottom - S3(14) };
+    }
 }
 static int aceHitAtV3(const POINT& pt) {
     AceRectsV3 R; aceRectsV3(R);
@@ -5013,6 +5070,17 @@ static int aceHitAtV3(const POINT& pt) {
     if (PtInRect(&R.setupBtn, pt)) return AH_SETUP;
     if (PtInRect(&R.engPy, pt))  return AH_ENGPY;
     if (PtInRect(&R.engCpp, pt)) return AH_ENGCPP;
+    DlSnap ds = dlSnapshot();
+    if (ds.active || g_aceMissing || g_aceWizForced) {   // overlay: header stays live, rest is swallowed
+        if (PtInRect(&R.wizFolder, pt))  return AH_WFOLDER;
+        if (PtInRect(&R.wizFast, pt))    return AH_WFAST;
+        if (PtInRect(&R.wizQual, pt))    return AH_WQUAL;
+        if (PtInRect(&R.wizLocOnnx, pt)) return AH_WLOC_ONNX;
+        if (PtInRect(&R.wizDlOnnx, pt))  return AH_WDL_ONNX;
+        if (PtInRect(&R.wizCompute, pt)) return AH_WCOMPUTE;
+        if (PtInRect(&R.wizCancel, pt))  return AH_WCANCEL;
+        return AH_NONE;
+    }
     if (PtInRect(&R.tierFast, pt)) return AH_TF;
     if (PtInRect(&R.tierQual, pt)) return AH_TQ;
     if (PtInRect(&R.think, pt))  return AH_THINK;
@@ -5082,7 +5150,7 @@ static const wchar_t* aceTipFor(int h) {
     case AH_GEN:    return L"GENERATE: queue this prompt with the selected options (starts the worker on demand)";
     case AH_FOLDER: return L"FOLDER: where the ACE-Step models live";
     case AH_ENGPY:  return L"PY engine: generation runs in the Python worker (ace/worker.py)";
-    case AH_ENGCPP: return L"C++ engine: generation runs inside MEQUAVAMP (native ONNX kernel - needs the onnx-internal-engine download in SETUP)";
+    case AH_ENGCPP: return L"C++ engine: generation runs inside MEQUAVAMP (native ONNX kernel - compute device GPU/CPU toggles under SETUP > COMPUTE; needs the onnx-internal-engine download)";
     case AH_SETUP:  return L"SETUP: model folder and downloads - the first-run wizard";
     case AH_QUEUE_TOGGLE: return g_aceQueueOpen
         ? L"HIDE DETAIL: collapse the queue + generated list (the NOW bar above still shows the current song)"
@@ -5102,6 +5170,7 @@ static const wchar_t* aceTipFor(int h) {
     case AH_WQUAL:  return L"Download the quality set (~46 GB): adds the XL 4B DiT";
     case AH_WLOC_ONNX:return L"LOCATE: point at the folder holding the C++ engine ONNX models - verifies what is present";
     case AH_WDL_ONNX:return L"Download the C++ ONNX engine set (~14 GB) into the ONNX folder";
+    case AH_WCOMPUTE: return L"COMPUTE DEVICE for the C++ engine: GPU (CUDA - default) or CPU. GPU jobs take the shared-card lock and fall back to CPU automatically when CUDA can't initialize";
     case AH_WCANCEL:return L"Cancel the running download, or close this panel";
     default: break;
     }
@@ -5565,6 +5634,17 @@ static void aceWizOnnx() {
     else aceNote("download already running");
 }
 
+// Toggle the C++ engine's compute device (GPU default / CPU) - the SETUP
+// overlay button, the agent (cppgpu) and the ini all funnel through here.
+static void aceToggleCompute() {
+    g_cppGpu = g_cppGpu ? 0 : 1;
+    acecpp::setGpu(g_cppGpu != 0);
+    saveSettings();
+    aceNote(g_cppGpu ? "C++ engine compute -> GPU (CUDA)"
+                     : "C++ engine compute -> CPU");
+    InvalidateRect(g.hAce, nullptr, FALSE);
+}
+
 static void aceWizFast() {
     std::vector<dl::Component> set(dl::fastSet());
     if (aceStartDownload(set, L"fast set")) aceNote("downloading fast set (~27 GB)...");
@@ -5589,6 +5669,7 @@ static int aceHitAt(const POINT& pt, const AceRects& R) {
         if (PtInRect(&R.wizQual, pt)) return AH_WQUAL;
         if (PtInRect(&R.wizLocOnnx, pt)) return AH_WLOC_ONNX;
         if (PtInRect(&R.wizDlOnnx, pt)) return AH_WDL_ONNX;
+        if (PtInRect(&R.wizCompute, pt)) return AH_WCOMPUTE;
         if (PtInRect(&R.wizCancel, pt)) return AH_WCANCEL;
         return AH_NONE;
     }
@@ -5828,6 +5909,7 @@ static void aceClick(int h) {
     case AH_WQUAL: aceWizQuality(); break;
     case AH_WLOC_ONNX: acePickOnnxDir(); break;
     case AH_WDL_ONNX: aceWizOnnx(); break;
+    case AH_WCOMPUTE: aceToggleCompute(); break;
     case AH_WCANCEL:
         if (dlSnapshot().active) aceWizCancelClick();
         else g_aceWizForced = false;
@@ -6275,6 +6357,8 @@ static void acePaintAll(HDC dc) {
             pathLine(R.wizOnnxPath, g_aceOnnxDir);
             aceBtn(dc, R.wizLocOnnx, L"LOCATE", g_aceHov == AH_WLOC_ONNX, false, false, g.fTiny, theme::TEXT);
             aceBtn(dc, R.wizDlOnnx, L"DOWNLOAD C++", g_aceHov == AH_WDL_ONNX, false, ds.active, g.fTiny, theme::TEXT);
+            aceBtn(dc, R.wizCompute, g_cppGpu ? L"COMPUTE: GPU" : L"COMPUTE: CPU",
+                   g_aceHov == AH_WCOMPUTE, false, g_cppGpu != 0, g.fTiny, theme::TEXT);
 
             // --- status / progress / note (all cached - no disk in paint) ---
             {
@@ -6689,6 +6773,7 @@ static void acePaintAllV2(HDC dc) {
             pathl(R.wizOnnxPath, g_aceOnnxDir);
             wb(R.wizLocOnnx, L"LOCATE", AH_WLOC_ONNX, false);
             wb(R.wizDlOnnx, L"DOWNLOAD C++", AH_WDL_ONNX, ds.active);
+            wb(R.wizCompute, g_cppGpu ? L"COMPUTE: GPU" : L"COMPUTE: CPU", AH_WCOMPUTE, g_cppGpu != 0);
             {
                 std::wstring stat; COLORREF sc = TEXT;
                 if (ds.active) { wchar_t b[192]; swprintf(b, 192, L"downloading %s  %d%%", wtou8(ds.target).c_str(), ds.pct); stat = b; }
@@ -6958,6 +7043,57 @@ static void acePaintAllV3(HDC dc) {
     setpill(R.ramCache, L"RAM CACHE", g_aceRamCache != 0, AH_RAMCACHE);
     setpill(R.freeIdle, L"FREE IDLE", g_aceFreeIdle != 0, AH_FREEIDLE);
     setpill(R.orch, L"ORCH", g_aceOrch != 0, AH_ORCH);
+
+    // ===== model setup overlay (V3) =====
+    {
+        DlSnap ds = dlSnapshot();
+        if (ds.active || g_aceMissing || g_aceWizForced) {
+            RECT panel = { S3(8), S3(46), cw - S3(8), ch - S3(8) };
+            card(panel, BG2, (float)S3(9), PURPLE, 1);
+            TXT(L"MODEL SETUP", R.wizTitle, TEXT, fBig, 0, false);
+            auto sect3 = [&](const RECT& rr, const wchar_t* t) { TXT(t, rr, MUTED, fXs, 0, false); };
+            auto pathl3 = [&](const RECT& rr, const std::wstring& pth) { TXT(pth.empty() ? L"..." : pth.c_str(), rr, MUTED2, fXs, 0, true); };
+            auto wb3 = [&](const RECT& r, const wchar_t* lbl, int id, bool act) {
+                bool hov = (g_aceHov == id);
+                pill(r, act ? RGB(24, 30, 44) : (hov ? CARD2 : CARD), act ? CYAN : LINE, 1);
+                TXT(lbl, r, act ? TEXT : MUTED, fXs, 1, false);
+            };
+            sect3(R.wizPyLbl, L"PY ENGINE  (fast / quality tiers)");
+            pathl3(R.wizPyPath, g_aceModelsDir);
+            wb3(R.wizFolder, L"LOCATE", AH_WFOLDER, false);
+            wb3(R.wizFast, L"DOWNLOAD FAST", AH_WFAST, ds.active);
+            wb3(R.wizQual, L"DOWNLOAD QUALITY", AH_WQUAL, ds.active);
+            sect3(R.wizOnnxLbl, L"C++ ENGINE  (ONNX internal)");
+            pathl3(R.wizOnnxPath, g_aceOnnxDir);
+            wb3(R.wizLocOnnx, L"LOCATE", AH_WLOC_ONNX, false);
+            wb3(R.wizDlOnnx, L"DOWNLOAD C++", AH_WDL_ONNX, ds.active);
+            wb3(R.wizCompute, g_cppGpu ? L"COMPUTE: GPU" : L"COMPUTE: CPU", AH_WCOMPUTE, g_cppGpu != 0);
+            {
+                std::wstring stat; COLORREF sc = TEXT;
+                if (ds.active) { wchar_t b[192]; swprintf(b, 192, L"downloading %s  %d%%", wtou8(ds.target).c_str(), ds.pct); stat = b; }
+                else if (!ds.err.empty()) { stat = L"error: " + ds.err; sc = RED; }
+                else { stat = (g_aceMissing ? L"PY: missing models" : std::wstring(L"PY: ready")) + L"      C++: " + (g_aceOnnxReport.empty() ? std::wstring(L"...") : g_aceOnnxReport); }
+                if (g_cppGpu && !acecpp::gpuActive()) stat += L"      (GPU fell back to CPU)";
+                TXT(stat.c_str(), R.wizStatus, sc, fXs, 0, true);
+                if (ds.active) {
+                    std::wstring note = ds.currentFile;
+                    if (ds.bytesTotal > 0) { wchar_t b[96]; swprintf(b, 96, L"   %lld / %lld MB", ds.bytesDone/1048576, ds.bytesTotal/1048576); note += b; }
+                    TXT(note.c_str(), R.wizNote, MUTED2, fXs, 0, true);
+                }
+            }
+            card(R.wizProg, BG, (float)S3(3), LINE, 1);
+            if (ds.active && ds.bytesTotal > 0) {
+                int pw = R.wizProg.right - R.wizProg.left - 4;
+                int fw = (int)((long long)pw * ds.bytesDone / ds.bytesTotal);
+                if (fw > 0) { RECT fr = { R.wizProg.left+2, R.wizProg.top+2, R.wizProg.left+2+fw, R.wizProg.bottom-2 };
+                    GraphicsPath p; v2Round(p, fr, S3(2));
+                    RectF frf((REAL)fr.left, (REAL)fr.top, (REAL)(fr.right-fr.left), (REAL)(fr.bottom-fr.top));
+                    LinearGradientBrush lb(frf, v2c(CYAN), v2c(PINK), LinearGradientModeHorizontal);
+                    gfx.FillPath(&lb, &p); }
+            }
+            wb3(R.wizCancel, ds.active ? L"CANCEL" : L"CLOSE", AH_WCANCEL, false);
+        }
+    }
 }
 
 static LRESULT CALLBACK AceProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {

@@ -15,6 +15,7 @@
 #include "ace.h"
 #include "common.h"
 #include "kernel/chain.h"
+#include "kernel/ort_session.h"
 #include <windows.h>
 #include <atomic>
 #include <thread>
@@ -22,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <functional>
 
 namespace acecpp {
 namespace {
@@ -128,6 +130,83 @@ void setStatus(const std::string& state, int pct, const std::wstring& desc,
     writeFileAtom(ace::jobsDir() + L"\\status.json", j);
 }
 
+// ---- cross-app GPU lock (C++ port of ace/worker.py's gpu_* protocol;
+// docs/GPU_ORCHESTRATOR.md). The engine used to be CPU-only and never
+// contended; with the CUDA EP it acquires/refreshes/releases the shared
+// lock exactly like the Python worker so ltx-strata & co. never OOM it.
+std::wstring orchDir() {
+    wchar_t p[MAX_PATH] = L"";
+    DWORD n = GetEnvironmentVariableW(L"APPDATA", p, MAX_PATH - 1);
+    std::wstring d = (n > 0 && n < (DWORD)(MAX_PATH - 1)) ? std::wstring(p) : std::wstring(L".");
+    return d + L"\\gpu-orch";
+}
+double epochNow() { return (double)time(nullptr); }
+
+struct OwnerLock { bool present = false; std::string owner; double ts = 0, ttl = 240; };
+OwnerLock readOwner() {
+    OwnerLock o;
+    std::wstring f = orchDir() + L"\\gpu-owner.json";
+    FILE* fh = _wfopen(f.c_str(), L"rb");
+    if (!fh) return o;
+    std::string text;
+    char buf[4096];
+    size_t r;
+    while ((r = fread(buf, 1, sizeof(buf), fh)) > 0) text.append(buf, r);
+    fclose(fh);
+    mj::Ptr v; std::string e;
+    if (!mj::parse(text, v, e) || !v || !v->isObj()) return o;
+    o.present = true;
+    o.owner = v->getS("owner");
+    o.ts = v->getN("ts", 0);
+    o.ttl = v->getN("ttl", 240);
+    return o;
+}
+void writeOwner(const char* owner) {  // owner=null writes {"owner":null}
+    std::wstring d = orchDir();
+    CreateDirectoryW(d.c_str(), nullptr);
+    std::string j = std::string("{\"owner\":") + (owner ? ("\"" + std::string(owner) + "\"") : "null") +
+                    ",\"ts\":" + std::to_string(epochNow()) + ",\"ttl\":240}";
+    writeFileAtom(d + L"\\gpu-owner.json", j);
+}
+bool gpuPeerFresh(std::string* peer) {
+    OwnerLock o = readOwner();
+    if (!o.present || o.owner.empty() || o.owner == "mequavamp") return false;
+    if (epochNow() - o.ts <= o.ttl) { if (peer) *peer = o.owner; return true; }
+    return false;
+}
+bool gpuAcquire() {
+    OwnerLock o = readOwner();
+    if (o.present && !o.owner.empty() && o.owner != "mequavamp" &&
+        epochNow() - o.ts <= o.ttl)
+        return false;                       // a live peer holds it
+    writeOwner("mequavamp");
+    return true;
+}
+void gpuRefresh() {
+    OwnerLock o = readOwner();
+    if (o.present && o.owner == "mequavamp") writeOwner("mequavamp");
+}
+void gpuRelease() {
+    OwnerLock o = readOwner();
+    if (o.present && o.owner == "mequavamp") writeOwner(nullptr);
+}
+// Wait until we hold the GPU (peer released / lock stale), heartbeating via
+// onWait(peer) each poll so status.json stays <12 s fresh. Honors cancel +
+// hold; force-takes after 1800 s so a hung peer can't deadlock us.
+bool gpuWaitForTurn(const std::function<void(const std::string&)>& onWait) {
+    double t0 = epochNow();
+    while (true) {
+        if (g_cancel.load()) return false;
+        if (g_hold.load()) { Sleep(250); continue; }
+        if (gpuAcquire()) return true;
+        std::string peer;
+        gpuPeerFresh(&peer);
+        if (onWait) onWait(peer);
+        if (epochNow() - t0 >= 1800.0) { writeOwner("mequavamp"); return true; }
+        Sleep(2000);
+    }
+}
+
 // ---- the queue -------------------------------------------------------------
 struct QJob {
     std::string id;
@@ -168,6 +247,25 @@ void runQueue() {
         g_cancel = false;
         ULONGLONG wall0 = GetTickCount64();
         setStatusWide(5, L"job " + a2wL(job.id.c_str()) + L": " + a2wL(job.caption.c_str()));
+        // GPU jobs coordinate through the shared lock (CPU jobs never contend).
+        // Held across the whole run, refreshed from the progress callback.
+        bool heldLock = false;
+        if (kernel::useGpu()) {
+            heldLock = gpuWaitForTurn([&](const std::string& peer) {
+                std::wstring w = peer.empty() ? std::wstring(L"GPU busy - waiting")
+                                              : L"waiting for GPU (peer: " + a2wL(peer.c_str()) + L")";
+                setStatus("waiting_gpu", 0, w);
+            });
+            if (g_cancel.load()) {  // cancelled while waiting for the GPU
+                std::string failed = "{\"id\":\"" + jsonEsc(job.id) + "\",\"ok\":false,\"error\":\"cancelled\"}";
+                writeFileAtom(ace::jobsDir() + L"\\failed\\" + a2wL(job.id.c_str()) + L".json", failed);
+                setStatus("error", 0, L"cancelled");
+                std::lock_guard<std::mutex> lk(g_qmtx);
+                g_cur = { false, QJob() };
+                continue;
+            }
+        }
+
         kernel::ChainParams p;
         p.onnxDir = onnxDir();
         p.silenceBin = silenceBin();
@@ -187,6 +285,7 @@ void runQueue() {
         p.preferDynDiT = true;
         p.cancel = &g_cancel;
         p.progress = [&](int pct, const std::wstring& stage) {
+            if (heldLock) gpuRefresh();   // keep the shared GPU lock fresh
             setStatusWide(pct, stage);
         };
         std::wstring rerr;
@@ -210,6 +309,7 @@ void runQueue() {
             writeFileAtom(ace::jobsDir() + L"\\failed\\" + a2wL(job.id.c_str()) + L".json", failed);
             setStatus("error", 0, rerr);
         }
+        if (heldLock) gpuRelease();
         {
             std::lock_guard<std::mutex> lk(g_qmtx);
             g_cur = { false, QJob() };
@@ -282,7 +382,7 @@ bool available() {
     return g_availCached;
 }
 
-std::string backend() { return kKernelBuilt ? "onnxruntime-cpu" : "none"; }
+std::string backend() { return kKernelBuilt ? (kernel::gpuActive() ? "onnxruntime-gpu" : "onnxruntime-cpu") : "none"; }
 
 bool queueGenerate(const mj::Ptr& params, const std::wstring& outPath, std::string* err) {
     std::wstring why;
@@ -429,5 +529,27 @@ void setHold(bool hold) {
     }
 }
 bool held() { return g_hold.load(); }
+
+// ---- compute device (GPU default; CPU fallback) ----
+void initCompute() {
+    // cublas/cudart/cudnn live in torch's lib dir (the ACE-Step venv); the
+    // kernel prepends it to PATH before the first CUDA probe.
+    wchar_t b[512] = L"";
+    GetPrivateProfileStringW(L"Main", L"AceTorchLib", L"", b, 512, iniDir().c_str());
+    std::wstring tl = b;
+    if (tl.empty()) tl = L"J:\\AceStep\\ACE-Step-1.5\\.venv\\Lib\\site-packages\\torch\\lib";
+    kernel::setTorchLibDir(tl);
+    kernel::setUseGpu(iniInt(L"AceCppGpu", 1) != 0);  // GPU is the default
+}
+
+void setGpu(bool on) {
+    WritePrivateProfileStringW(L"Main", L"AceCppGpu", on ? L"1" : L"0", iniDir().c_str());
+    kernel::setUseGpu(on);
+    if (kernel::sessionsLoaded()) kernel::releaseSessions();  // re-resolve device
+}
+
+bool gpuWanted() { return kernel::useGpu(); }
+bool gpuActive() { return kernel::gpuActive(); }
+std::string gpuWhy() { return kernel::gpuWhy(); }
 
 }  // namespace acecpp

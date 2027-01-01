@@ -67,4 +67,10 @@ std::wstring onnxDirPath();                 // ONNX model root (ini AceOnnx)
 void setOnnxDir(const std::wstring& dir);   // persist ini AceOnnx
 bool onnxReady(std::wstring* why);          // C++ engine ONNX set complete? why = first missing piece
 
+// ---- compute device (GPU default, automatic CPU fallback) ----
+void initCompute();   // startup: ini AceCppGpu/AceTorchLib -> kernel
+void setGpu(bool on); // toggle + persist ini AceCppGpu + re-resolve provider
+bool gpuWanted();     // user's toggle state
+bool gpuActive();     // CUDA EP resolved for the current sessions?
+std::string gpuWhy(); // fallback reason when wanted but not active
 }  // namespace acecpp

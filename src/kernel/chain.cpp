@@ -301,6 +301,7 @@ void releaseSessionsLocked() {
 void releaseSessions() {
     std::lock_guard<std::mutex> lk(g_sessMtx);
     releaseSessionsLocked();
+    gpuResolutionReset();  // next load re-probes the device (toggle may have moved)
 }
 
 bool preloadSessions(const std::wstring& onnxDir, std::wstring* err) {
@@ -308,7 +309,7 @@ bool preloadSessions(const std::wstring& onnxDir, std::wstring* err) {
     SessionCache& sc = sessCache();
     std::string oerr;
     if (sc.ok && sc.dir == onnxDir) return true;
-    if (sc.ok) releaseSessionsLocked();
+    if (sc.ok) { releaseSessionsLocked(); gpuResolutionReset(); }
     if (!loadSessionsLocked(onnxDir, &oerr)) {
         if (err) *err = a2wL2(oerr);
         return false;

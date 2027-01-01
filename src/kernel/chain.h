@@ -1,4 +1,4 @@
-// MEQUAVAMP - ACE-Step native DiT chain (ONNX Runtime, CPU).
+// MEQUAVAMP - ACE-Step native DiT chain (ONNX Runtime, GPU or CPU).
 // Port of the verified community chain (verify_chain.py — corr 0.9967 vs the
 // author's published reference): tokenize -> Qwen3-Embedding -> condition
 // encoder -> 8-step Euler DiT -> VAE decoder -> float32 stereo WAV
@@ -38,7 +38,7 @@ bool chainReady(const std::wstring& onnxDir, const std::wstring& silenceBin,
 bool runChain(const ChainParams& p, const std::wstring& outWavF32, std::wstring* err);
 
 // Session memory policy (the kernel's "VRAM" is its ~10 GB of resident
-// session weights — CPU EP holds them in host RAM):
+// session weights — host RAM on the CPU EP, VRAM on the CUDA EP):
 //   sessionsLoaded()  — are the graphs resident right now?
 //   releaseSessions() — free them (call when the queue is empty and the
 //                       FREE-ON-IDLE policy is on; next gen cold-loads).

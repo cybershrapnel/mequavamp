@@ -55,4 +55,16 @@ private:
     std::wstring path_;
 };
 
+// ---- compute device selection (GPU default; automatic CPU fallback) ----
+// setUseGpu records user intent; resolution happens at the first session
+// load of each cycle: that load probes the CUDA EP and the outcome (GPU, or
+// CPU + reason) pins every session in the cycle. releaseSessions() and
+// setUseGpu() re-open resolution.
+void setUseGpu(bool on);
+bool useGpu();
+bool gpuActive();               // did the current session cycle resolve to CUDA?
+std::string gpuWhy();           // fallback reason when GPU was wanted but failed
+void gpuResolutionReset();      // internal: forget the resolved device
+void setTorchLibDir(const std::wstring& dir);  // prepended to PATH before the
+// first CUDA probe (cublas/cudart/cudnn live in torch's lib dir)
 }  // namespace kernel
