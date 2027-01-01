@@ -28,6 +28,7 @@
 #include <ctime>
 #include <cstring>
 #include <wchar.h>
+#include <winhttp.h>
 
 #define WM_MQ_STREAMEND (WM_APP + 1)
 #define WM_MQ_VOICEERROR (WM_APP + 2)
@@ -78,6 +79,7 @@ struct AppState {
     DWORD errUntil = 0;
     HWND hPlayer = nullptr, hList = nullptr, hViz = nullptr, hVizWave = nullptr, hDrop = nullptr, hEq = nullptr, hArt = nullptr, hSkins = nullptr, hAce = nullptr;
     HFONT fLed = nullptr, fUi = nullptr, fSmall = nullptr, fWord = nullptr, fTiny = nullptr;
+    HFONT fUi3 = nullptr, fSmall3 = nullptr, fTiny3 = nullptr;  // V3 studio fonts (decimal-scaled, independent of g_uiScale)
     HFONT pfUi = nullptr, pfSmall = nullptr, pfTiny = nullptr;  // player-only 1x set
     std::wstring iniPath, plPath;
     bool exiting = false;
@@ -159,6 +161,10 @@ static int g_dockList = 0, g_dockViz = 0, g_dockWave = 0, g_dockDrop = 0, g_dock
 static bool g_magnets = true;  // magnetic sticky docking on/off
 static int g_uiScale = 1;      // satellite UI scale: 1 / 2 / 3
 static inline int S(int v) { return v * g_uiScale; }
+static float g_aceV3Scale = 1.0f;  // V3 studio scale - decimal, fully independent of the global 1x/2x/3x
+static inline int S3(int v) { return (int)(v * g_aceV3Scale + 0.5f); }  // V3-only layout scaler
+static void recreateV3Fonts();
+static void aceApplyEditFonts();
 // playlist geometry scales with g_uiScale (the constants above stay 1x bases)
 static int rowH()    { return ROW_H * g_uiScale; }
 static int hdrH()    { return LIST_HDR_H * g_uiScale; }
@@ -174,7 +180,7 @@ enum { AH_NONE = 0, AH_TF, AH_TQ, AH_THINK, AH_INSTR, AH_DUR, AH_OFF, AH_GEN,
        AH_XCLOSE, AH_RAMCACHE, AH_FREEIDLE, AH_ORCH, AH_QUEUE_TOGGLE,
        AH_REMIX, AH_REMIX_CLR, AH_MAX,
        AH_LYR0 = AH_MAX + 1, AH_PRM0 = AH_LYR0 + 6, AH_SNG0 = AH_PRM0 + 6,
-       AH_UITOGL = AH_SNG0 + 6 };
+       AH_UITOGL = AH_SNG0 + 6, AH_V3ZIN, AH_V3ZOUT, AH_LTX0 = AH_V3ZOUT + 1 };
 static int g_aceTier = 0;          // 0 = fast (2B turbo), 1 = quality (4B XL turbo)
 static bool g_aceThink = true;     // use the 5Hz LM (richer results, slower)
 static bool g_aceInstr = false;    // instrumental (no vocals)
@@ -188,6 +194,10 @@ static POINT g_aceTipPt = { 0, 0 };  // cursor, client coords
 static ace::Status g_aceSt;        // cached worker status (500ms timer)
 static bool g_aceAlive = false;
 static std::vector<ace::Take> g_aceTakes;
+static volatile LONG g_ltxOk = 0;                 // ltx-strata reachable (probe thread)
+static std::wstring g_ltxHost = L"127.0.0.1";     // ltx-strata host (ini LtxHost)
+static int g_ltxPort = 8791;                       // ltx-strata port (ini LtxPort)
+static void aceTakeSendToLtx(int row);
 static std::wstring g_aceNote;     // transient one-line note (errors, queued id)
 static DWORD g_aceNoteUntil = 0;
 static const wchar_t* ACE_DURS[] = { L"AUTO", L"15", L"30", L"60", L"120", L"300" };
@@ -205,7 +215,7 @@ static bool g_aceQueueOpen = true;  // JOBS detail rows expanded (NOW-bar dropdo
 static bool g_aceMaximized = false; // studio maximized (normal size OR maximized - never resized)
 static RECT g_aceNormalRect = { 0, 0, 0, 0 };   // saved normal-mode rect (session)
 static std::wstring g_aceRemixSrc;              // remix source audio = base latent (empty = off)
-static bool g_aceUiV2 = false;  // studio V2: fancy AI-generator UI (V1 = classic vampire deck)
+static int  g_aceUiMode = 0;    // studio UI: 0=V1 classic deck, 1=V2 fancy reskin, 2=V3 full ltx-strata interface
 static inline int aceH() { return g_aceQueueOpen ? ACEH_EXP : ACEH_COL; }
 
 // One row of the merged JOBS view: engine queue + running + done takes.
@@ -1363,7 +1373,10 @@ static void saveSettings() {
     iniSet(L"AceOrch", g_aceOrch);
     iniSet(L"AceQueueOpen", g_aceQueueOpen ? 1 : 0);
     iniSet(L"AceMax", g_aceMaximized ? 1 : 0);
-    iniSet(L"AceUiV2", g_aceUiV2 ? 1 : 0);
+    iniSet(L"AceUiMode", g_aceUiMode);
+    iniSet(L"AceV3Scale", (int)(g_aceV3Scale * 100 + 0.5f));
+    iniSetStr(L"LtxHost", g_ltxHost);
+    iniSet(L"LtxPort", g_ltxPort);
     ace::writeIdlePolicy();
     if (g.hAce && IsWindow(g.hAce)) {
         RECT r; GetWindowRect(g.hAce, &r);
@@ -1475,7 +1488,9 @@ static void loadSettings() {
     g_aceOrch = iniGet(L"AceOrch", 1);
     g_aceQueueOpen = iniGet(L"AceQueueOpen", 1) != 0;
     g_aceMaximized = iniGet(L"AceMax", 0) != 0;
-    g_aceUiV2 = iniGet(L"AceUiV2", 0) != 0;
+    { int m = iniGet(L"AceUiMode", -1); g_aceUiMode = (m >= 0 && m <= 2) ? m : (iniGet(L"AceUiV2", 0) ? 1 : 0); }
+    { float v = iniGet(L"AceV3Scale", 100) / 100.0f; if (v < 0.7f) v = 0.7f; if (v > 1.5f) v = 1.5f; g_aceV3Scale = v; }
+    g_ltxHost = iniGetStr(L"LtxHost", L"127.0.0.1"); g_ltxPort = iniGet(L"LtxPort", 8791); if (g_ltxPort < 1 || g_ltxPort > 65535) g_ltxPort = 8791;
     ace::writeIdlePolicy();
     if (g_aceTier < 0) g_aceTier = 0;
     if (g_aceTier > 1) g_aceTier = 1;
@@ -4899,7 +4914,142 @@ static int aceEditRight() {   // right edge for the EDIT children (maximize-awar
     }
     return rw;
 }
+// ---------------- V3 layout: proper ltx-strata-style 2-column interface ----------------
+// Left column = creation (title / prompt / lyrics / model+options / GENERATE),
+// right column = results (NOW / queue of takes / console + engine settings).
+// Flex heights so it always fits the large V3 window at any UiScale.
+struct AceRectsV3 {
+    RECT v2Btn, xMax, xClose, zOut, zLbl, zIn;
+    RECT engPy, engCpp, setupBtn;
+    RECT titleCard, promptCard, lyricCard, modelCard, genBtn;
+    RECT titleEdit, promptEdit, lyricEdit;
+    RECT tierFast, tierQual, think, instr, durBtn, offBtn, remixBtn, remixClr;
+    RECT resultCard, queueCard, consoleCard, nowBar;
+    RECT ramCache, freeIdle, orch;
+    RECT row[6], rowAdd[6], rowPlay[6], rowLyr[6], rowPrm[6], rowSng[6], rowLtx[6];
+};
+static void aceRectsV3(AceRectsV3& R) {
+    RECT cr; GetClientRect(g.hAce, &cr);
+    int cw = cr.right, ch = cr.bottom;
+    int M = S3(14), TB = S3(48), GAP = S3(10), LW = S3(420);
+    if (LW * 2 + M * 3 > cw) LW = (cw - M * 3) / 2;          // narrow screens: shrink left col
+    // topbar window buttons (right-aligned)
+    int bx = cw - M;
+    R.xClose = { bx - S3(34), S3(9), bx, S3(39) };            bx -= S3(34) + S3(6);
+    R.xMax   = { bx - S3(34), S3(9), bx, S3(39) };            bx -= S3(34) + S3(6);
+    R.v2Btn  = { bx - S3(46), S3(9), bx, S3(39) };            bx -= S3(46) + S3(10);
+    R.setupBtn = { bx - S3(64), S3(11), bx, S3(37) };         bx -= S3(64) + S3(8);
+    R.engCpp = { bx - S3(46), S3(11), bx, S3(37) };           bx -= S3(46) + S3(6);
+    R.engPy  = { bx - S3(40), S3(11), bx, S3(37) };           bx -= S3(40) + S3(12);
+    R.zIn    = { bx - S3(30), S3(11), bx, S3(37) };            bx -= S3(30) + S3(6);
+    R.zLbl   = { bx - S3(48), S3(11), bx, S3(37) };            bx -= S3(48) + S3(8);
+    R.zOut   = { bx - S3(30), S3(11), bx, S3(37) };
+    // left column
+    int lx = M, lw = LW, ltop = TB + GAP, lbot = ch - M;
+    int genH = S3(50), titleH = S3(44), modelH = S3(168);
+    R.genBtn     = { lx, lbot - genH, lx + lw, lbot };
+    R.titleCard  = { lx, ltop, lx + lw, ltop + titleH };
+    R.modelCard  = { lx, R.genBtn.top - GAP - modelH, lx + lw, R.genBtn.top - GAP };
+    int midTop = R.titleCard.bottom + GAP, midBot = R.modelCard.top - GAP;
+    int midH = midBot - midTop; if (midH < S3(80)) midH = S3(80);
+    int promptH = midH * 46 / 100;
+    R.promptCard = { lx, midTop, lx + lw, midTop + promptH };
+    R.lyricCard  = { lx, R.promptCard.bottom + GAP, lx + lw, midBot };
+    // EDIT wells (inside cards, under their labels)
+    R.titleEdit  = { R.titleCard.left + S3(12),  R.titleCard.top + S3(22),  R.titleCard.right - S3(12),  R.titleCard.bottom - S3(8) };
+    R.promptEdit = { R.promptCard.left + S3(12), R.promptCard.top + S3(22), R.promptCard.right - S3(12), R.promptCard.bottom - S3(8) };
+    R.lyricEdit  = { R.lyricCard.left + S3(12),  R.lyricCard.top + S3(22),  R.lyricCard.right - S3(12),  R.lyricCard.bottom - S3(8) };
+    // model card internals: label / tier row / option checkboxes / dur-off-remix row
+    int mx = R.modelCard.left + S3(12), mw = lw - S3(24), my = R.modelCard.top + S3(24);
+    int tierH = S3(38);
+    R.tierFast = { mx, my, mx + (mw - S3(8)) / 2, my + tierH };
+    R.tierQual = { R.tierFast.right + S3(8), my, mx + mw, my + tierH };
+    my += tierH + S3(9);
+    int chkH = S3(25), chkW = (mw - S3(8)) / 2;
+    R.think = { mx, my, mx + chkW, my + chkH };
+    R.instr = { R.think.right + S3(8), my, mx + mw, my + chkH };
+    my += chkH + S3(9);
+    int obH = S3(28), obW = (mw - S3(16)) / 3;
+    R.durBtn  = { mx, my, mx + obW, my + obH };
+    R.offBtn  = { R.durBtn.right + S3(8), my, R.durBtn.right + S3(8) + obW, my + obH };
+    R.remixBtn = { R.offBtn.right + S3(8), my, mx + mw, my + obH };
+    R.remixClr = R.remixBtn;
+    // right column
+    int rx = lx + lw + GAP, rw = cw - rx - M, rtop = TB + GAP, rbot = ch - M;
+    int resH = S3(104), conH = S3(118);
+    R.resultCard  = { rx, rtop, rx + rw, rtop + resH };
+    R.consoleCard = { rx, rbot - conH, rx + rw, rbot };
+    R.queueCard   = { rx, R.resultCard.bottom + GAP, rx + rw, R.consoleCard.top - GAP };
+    R.nowBar = { R.resultCard.left + S3(14), R.resultCard.top + S3(36), R.resultCard.right - S3(14), R.resultCard.bottom - S3(12) };
+    // console card: engine settings pills along the bottom, log line above
+    int cy = R.consoleCard.bottom - S3(10) - S3(26);
+    int cw3 = (rw - S3(28) - S3(8) * 2) / 3;
+    R.ramCache = { R.consoleCard.left + S3(14), cy, R.consoleCard.left + S3(14) + cw3, cy + S3(26) };
+    R.freeIdle = { R.ramCache.right + S3(8), cy, R.ramCache.right + S3(8) + cw3, cy + S3(26) };
+    R.orch     = { R.freeIdle.right + S3(8), cy, R.consoleCard.right - S3(14), cy + S3(26) };
+    // queue rows: text + 5 action pills
+    int qy = R.queueCard.top + S3(32), rowH = S3(30), actW = S3(38), agap = S3(5);
+    int textW = rw - S3(24) - (actW * 6 + agap * 6);
+    if (textW < S3(120)) textW = S3(120);
+    for (int i = 0; i < 6; i++) {
+        R.row[i]     = { R.queueCard.left + S3(12), qy, R.queueCard.left + S3(12) + textW, qy + rowH };
+        int ax = R.row[i].right + S3(6);
+        R.rowAdd[i]  = { ax, qy, ax + actW, qy + rowH }; ax += actW + agap;
+        R.rowPlay[i] = { ax, qy, ax + actW, qy + rowH }; ax += actW + agap;
+        R.rowLyr[i]  = { ax, qy, ax + actW, qy + rowH }; ax += actW + agap;
+        R.rowPrm[i]  = { ax, qy, ax + actW, qy + rowH }; ax += actW + agap;
+        R.rowSng[i]  = { ax, qy, ax + actW, qy + rowH }; ax += actW + agap;
+        R.rowLtx[i]  = { ax, qy, ax + actW, qy + rowH };
+        qy += rowH + S3(5);
+    }
+}
+static int aceHitAtV3(const POINT& pt) {
+    AceRectsV3 R; aceRectsV3(R);
+    if (PtInRect(&R.xClose, pt)) return AH_XCLOSE;
+    if (PtInRect(&R.xMax, pt))   return AH_MAX;
+    if (PtInRect(&R.v2Btn, pt))  return AH_UITOGL;
+    if (PtInRect(&R.zIn, pt))    return AH_V3ZIN;
+    if (PtInRect(&R.zOut, pt))   return AH_V3ZOUT;
+    if (PtInRect(&R.setupBtn, pt)) return AH_SETUP;
+    if (PtInRect(&R.engPy, pt))  return AH_ENGPY;
+    if (PtInRect(&R.engCpp, pt)) return AH_ENGCPP;
+    if (PtInRect(&R.tierFast, pt)) return AH_TF;
+    if (PtInRect(&R.tierQual, pt)) return AH_TQ;
+    if (PtInRect(&R.think, pt))  return AH_THINK;
+    if (PtInRect(&R.instr, pt))  return AH_INSTR;
+    if (PtInRect(&R.durBtn, pt)) return AH_DUR;
+    if (PtInRect(&R.offBtn, pt)) return AH_OFF;
+    if (!g_aceRemixSrc.empty() && PtInRect(&R.remixClr, pt)) return AH_REMIX_CLR;
+    if (PtInRect(&R.remixBtn, pt)) return AH_REMIX;
+    if (PtInRect(&R.genBtn, pt))  return AH_GEN;
+    if (PtInRect(&R.ramCache, pt)) return AH_RAMCACHE;
+    if (PtInRect(&R.freeIdle, pt)) return AH_FREEIDLE;
+    if (PtInRect(&R.orch, pt))    return AH_ORCH;
+    for (int i = 0; i < 6; i++) {
+        if (PtInRect(&R.row[i], pt))     return AH_ROW0 + i;
+        if (PtInRect(&R.rowAdd[i], pt))  return AH_ADD0 + i;
+        if (PtInRect(&R.rowPlay[i], pt)) return AH_PLAY0 + i;
+        if (PtInRect(&R.rowLyr[i], pt))  return AH_LYR0 + i;
+        if (PtInRect(&R.rowPrm[i], pt))  return AH_PRM0 + i;
+        if (PtInRect(&R.rowSng[i], pt))  return AH_SNG0 + i;
+        if (g_ltxOk && PtInRect(&R.rowLtx[i], pt)) return AH_LTX0 + i;
+    }
+    return AH_NONE;
+}
+static int aceHitAt(const POINT& pt, const AceRects& R);  // fwd (V1/V2 hit-test defined below)
+static int aceHitAtMode(const POINT& pt) {
+    if (g_aceUiMode == 2) return aceHitAtV3(pt);
+    AceRects R; aceRects(R); return aceHitAt(pt, R);
+}
+
 static void acePlaceEdits() {
+    if (g_aceUiMode == 2) {
+        AceRectsV3 R3; aceRectsV3(R3);
+        if (g_hAceTitle) MoveWindow(g_hAceTitle, R3.titleEdit.left, R3.titleEdit.top, R3.titleEdit.right - R3.titleEdit.left, R3.titleEdit.bottom - R3.titleEdit.top, TRUE);
+        if (g_hAceCap)   MoveWindow(g_hAceCap,   R3.promptEdit.left, R3.promptEdit.top, R3.promptEdit.right - R3.promptEdit.left, R3.promptEdit.bottom - R3.promptEdit.top, TRUE);
+        if (g_hAceLrc)   MoveWindow(g_hAceLrc,   R3.lyricEdit.left, R3.lyricEdit.top, R3.lyricEdit.right - R3.lyricEdit.left, R3.lyricEdit.bottom - R3.lyricEdit.top, TRUE);
+        return;
+    }
     int rw = aceEditRight();
     if (g_hAceTitle) MoveWindow(g_hAceTitle, S(8), S(40), rw - S(8), S(14), TRUE);
     if (g_hAceCap) MoveWindow(g_hAceCap, S(8), S(120), rw - S(8), S(40), TRUE);
@@ -4940,6 +5090,8 @@ static const wchar_t* aceTipFor(int h) {
     case AH_XCLOSE: return L"Close the studio - reopen it with the ACE button on the player";
     case AH_MAX:    return L"MAXIMIZE / RESTORE: the studio is fixed-size - normal window or maximized (no drag-resizing)";
     case AH_UITOGL: return L"Toggle the studio look: V1 classic vampire deck  /  V2 fancy AI-generator UI";
+    case AH_V3ZIN:  return L"Enlarge the V3 studio interface - fine decimal zoom (independent of the main UI scale)";
+    case AH_V3ZOUT: return L"Shrink the V3 studio interface - fine decimal zoom (independent of the main UI scale)";
     case AH_REMIX:  return L"REMIX SOURCE: pick an audio file (or press SNG on a take) - the next GENERATE uses it as the base latent (cover, PY engine)";
     case AH_REMIX_CLR: return L"CLEAR REMIX SOURCE: the next GENERATE goes back to plain text2music";
     case AH_RAMCACHE: return L"RAM CACHE: keep the engine models resident in system RAM - reloads are instant (first load happens in the background)";
@@ -4959,6 +5111,7 @@ static const wchar_t* aceTipFor(int h) {
     if (h >= AH_LYR0 && h < AH_PRM0) return L"REUSE LYRICS: copy this take's lyrics into the LYRICS box";
     if (h >= AH_PRM0 && h < AH_SNG0) return L"REUSE PROMPT: copy this take's prompt into the PROMPT box";
     if (h >= AH_SNG0 && h < AH_SNG0 + 6) return L"REUSE SONG: use this take as the REMIX SOURCE (base latent) for the next GENERATE";
+    if (h >= AH_LTX0 && h < AH_LTX0 + 6) return L"SEND TO LTX-STRATA: load this track into ltx-strata's audio drive (staged - nothing renders yet; set prompt/images/knobs there and press Generate; uploads the file if ltx-strata is remote)";
     return nullptr;
 }
 
@@ -5170,6 +5323,118 @@ static void aceGenerate() {
     aceNote("queued " + id);
     g_aceSt = ace::readStatus();
     InvalidateRect(g.hAce, nullptr, FALSE);
+}
+
+// ===================== ltx-strata bridge =====================
+// Send a generated track to ltx-strata (default port 8791) as the source-audio
+// driver for a FULL music-video generation. Local ltx-strata -> hand it the file
+// path directly; remote -> upload the audio first, then generate from the path
+// it returns. A background thread probes GET /api/status every 5 s (g_ltxOk).
+static bool ltxHttp(const std::wstring& method, const std::wstring& path,
+                    const std::string& body, std::string& resp, int timeoutMs) {
+    resp.clear();
+    HINTERNET ses = WinHttpOpen(L"MEQUAVAMP/2.2", WINHTTP_ACCESS_TYPE_NO_PROXY,
+                                WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!ses) return false;
+    WinHttpSetTimeouts(ses, timeoutMs, timeoutMs, timeoutMs, timeoutMs);
+    HINTERNET conn = WinHttpConnect(ses, g_ltxHost.c_str(), (INTERNET_PORT)g_ltxPort, 0);
+    if (!conn) { WinHttpCloseHandle(ses); return false; }
+    HINTERNET req = WinHttpOpenRequest(conn, method.c_str(), path.c_str(), nullptr,
+                                       WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0);
+    if (!req) { WinHttpCloseHandle(conn); WinHttpCloseHandle(ses); return false; }
+    BOOL sent;
+    if (body.empty())
+        sent = WinHttpSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                                  WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
+    else
+        sent = WinHttpSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                                  (VOID*)body.data(), (DWORD)body.size(), (DWORD)body.size(), 0);
+    if (sent && WinHttpReceiveResponse(req, nullptr)) {
+        DWORD avail = 0; char buf[8192];
+        while (WinHttpQueryDataAvailable(req, &avail) && avail) {
+            DWORD rd = avail < (DWORD)sizeof(buf) ? avail : (DWORD)sizeof(buf), got = 0;
+            if (!WinHttpReadData(req, buf, rd, &got) || !got) break;
+            resp.append(buf, got);
+        }
+    }
+    WinHttpCloseHandle(req); WinHttpCloseHandle(conn); WinHttpCloseHandle(ses);
+    return !resp.empty();
+}
+static std::string b64enc(const std::string& in) {
+    static const char* T = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string o; o.reserve(((in.size() + 2) / 3) * 4);
+    size_t i = 0, n = in.size();
+    while (i + 3 <= n) {
+        unsigned v = (unsigned char)in[i] << 16 | (unsigned char)in[i + 1] << 8 | (unsigned char)in[i + 2];
+        o += T[(v >> 18) & 63]; o += T[(v >> 12) & 63]; o += T[(v >> 6) & 63]; o += T[v & 63];
+        i += 3;
+    }
+    size_t rem = n - i;
+    if (rem == 1) { unsigned v = (unsigned char)in[i] << 16;
+        o += T[(v >> 18) & 63]; o += T[(v >> 12) & 63]; o += "=="; }
+    else if (rem == 2) { unsigned v = (unsigned char)in[i] << 16 | (unsigned char)in[i + 1] << 8;
+        o += T[(v >> 18) & 63]; o += T[(v >> 12) & 63]; o += T[(v >> 6) & 63]; o += '='; }
+    return o;
+}
+static bool ltxProbeNow() { std::string resp; return ltxHttp(L"GET", L"/api/status", "", resp, 900); }
+static DWORD WINAPI ltxProbeThread(LPVOID) {
+    while (true) { InterlockedExchange(&g_ltxOk, ltxProbeNow() ? 1 : 0); Sleep(5000); }
+}
+// --- ltx-strata transport: get a track's audio to ltx-strata and hand back a
+// --- path ltx-strata can use. Local -> the file's own path (no copy). Remote ->
+// --- upload the file, return its server-side path. Shared by EVERY ltx action
+// --- (auto-generate today, the staging pipeline next) so transport lives once.
+static bool ltxIsLocal() {
+    std::wstring h = g_ltxHost;
+    return h == L"127.0.0.1" || h == L"localhost" || h == L"::1";
+}
+static bool ltxDeliverAudio(const std::wstring& file, std::string& outPath, std::string& err) {
+    if (ltxIsLocal()) { outPath = wtou8(file.c_str()); return true; }
+    std::string bytes;
+    if (!readTextFileW(file, bytes) || bytes.empty()) { err = "cannot read the audio file"; return false; }
+    std::wstring fnFull = baseNameNoExt(file.c_str()) + extOf(file.c_str());
+    std::string upBody = "name:" + wtou8(fnFull.c_str()) + "\ndata:" + b64enc(bytes) + "\n";
+    std::string resp;
+    aceNote("uploading to ltx-strata (" + std::to_string((long)(bytes.size() / 1024)) + " KB)...");
+    if (g.hAce) InvalidateRect(g.hAce, nullptr, FALSE);
+    if (!ltxHttp(L"POST", L"/api/upload", upBody, resp, 60000)) { err = "upload failed"; return false; }
+    mj::Ptr v; std::string e;
+    if (!mj::parse(resp, v, e) || !v || !v->isObj() || !v->getB("ok", false)) {
+        err = "upload rejected: " + ((v && v->isObj()) ? v->getS("error") : resp);
+        if (err.size() > 120) err = err.substr(0, 117) + "...";
+        return false;
+    }
+    outPath = v->getS("path");
+    if (outPath.empty()) { err = "upload returned no path"; return false; }
+    return true;
+}
+static void aceTakeSendToLtx(int row) {
+    if (row < 0 || row >= (int)g_aceJobs.size()) return;
+    const AceJobRow& r = g_aceJobs[row];
+    if (!r.playable || r.file.empty()) { aceNote("LTX: that row has no audio file"); return; }
+    if (!ltxProbeNow()) { InterlockedExchange(&g_ltxOk, 0);
+        aceNote("ltx-strata not reachable at " + wtou8(g_ltxHost.c_str()) + ":" + std::to_string(g_ltxPort)); return; }
+    InterlockedExchange(&g_ltxOk, 1);
+    // Transport: file -> a path ltx-strata can use (local path, or uploaded path).
+    std::string audioPath, derr;
+    if (!ltxDeliverAudio(r.file, audioPath, derr)) { aceNote("LTX: " + derr); return; }
+    // ============================== ACTION ==============================
+    // STAGING: hand the delivered audio path to /api/audio-import — ltx-strata
+    // loads it into its UI audio drive WITHOUT auto-running. The user sets
+    // prompt/images/knobs there and presses Generate themselves.
+    std::string impBody = "path:" + audioPath + "\n";
+    std::string resp;
+    if (!ltxHttp(L"POST", L"/api/audio-import", impBody, resp, 20000)) {
+        aceNote("LTX: audio-import request failed"); return;
+    }
+    mj::Ptr v; std::string e;
+    if (mj::parse(resp, v, e) && v && v->isObj() && v->getB("ok", false)) {
+        aceNote("-> ltx-strata: audio loaded into the UI audio drive — set prompt/images there and press Generate");
+    } else {
+        std::string err = (v && v->isObj()) ? v->getS("error") : resp;
+        if (err.size() > 120) err = err.substr(0, 117) + "...";
+        aceNote("ltx-strata: " + err);
+    }
 }
 
 static void aceTakeAdd(int row, bool play) {
@@ -5397,6 +5662,44 @@ static void acePickRemixSrc() {
 }
 
 // Maximize / restore - the studio is fixed-size: normal window OR maximized.
+static void aceSetMaximized(bool max);   // fwd (aceApplyModeSize uses it)
+// V3 window sizing: a proper large interface, not the tight 470px deck
+static void aceV3Size(int& w, int& h) {
+    // Content-driven: the V3 layout is designed around ~1080x720 at scale 1.0.
+    // The window scales with g_aceV3Scale so content always fills it proportionally
+    // (fixes "too small at 1x / too big at 2x" from the old screen-relative sizing).
+    w = (int)(1080 * g_aceV3Scale + 0.5f);
+    h = (int)(720 * g_aceV3Scale + 0.5f);
+    MONITORINFO mi; mi.cbSize = sizeof(mi);
+    int aw = 1280, ah = 860;
+    if (g.hAce) {
+        auto m = MonitorFromWindow(g.hAce, MONITOR_DEFAULTTONEAREST);
+        if (m && GetMonitorInfoW(m, &mi)) { aw = mi.rcWork.right - mi.rcWork.left; ah = mi.rcWork.bottom - mi.rcWork.top; }
+    }
+    if (w > (int)(aw * 0.94)) w = (int)(aw * 0.94);
+    if (h > (int)(ah * 0.94)) h = (int)(ah * 0.94);
+    if (w < S3(760)) w = S3(760);
+    if (h < S3(520)) h = S3(520);
+}
+static void aceApplyModeSize() {
+    if (!g.hAce || !IsWindow(g.hAce)) return;
+    if (g_aceMaximized) { aceSetMaximized(true); return; }
+    int w, h, x, y;
+    if (g_aceUiMode == 2) {
+        aceV3Size(w, h);
+        MONITORINFO mi; mi.cbSize = sizeof(mi);
+        auto m = MonitorFromWindow(g.hAce, MONITOR_DEFAULTTONEAREST);
+        if (m && GetMonitorInfoW(m, &mi)) {
+            int aw = mi.rcWork.right - mi.rcWork.left, ah = mi.rcWork.bottom - mi.rcWork.top;
+            x = mi.rcWork.left + (aw - w) / 2; y = mi.rcWork.top + (ah - h) / 2;
+        } else { x = g.aceX; y = g.aceY; }
+    } else { w = S(ACEW); h = S(aceH()); x = g.aceX; y = g.aceY; }
+    SetWindowPos(g.hAce, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    g_aceNormalRect = { x, y, x + w, y + h };
+    acePlaceEdits();
+    InvalidateRect(g.hAce, nullptr, FALSE);
+}
+
 static void aceSetMaximized(bool max) {
     if (!g.hAce || !IsWindow(g.hAce)) return;
     RECT wr; GetWindowRect(g.hAce, &wr);
@@ -5409,12 +5712,14 @@ static void aceSetMaximized(bool max) {
                          mi.rcWork.right - mi.rcWork.left, mi.rcWork.bottom - mi.rcWork.top,
                          SWP_NOZORDER | SWP_NOACTIVATE);
     } else {
+        int nw, nh;
+        if (g_aceUiMode == 2) aceV3Size(nw, nh); else { nw = S(ACEW); nh = S(aceH()); }
         RECT nr = g_aceNormalRect;
         if ((nr.right - nr.left) < S(100) || (nr.bottom - nr.top) < S(100)) {
             nr.left = g.aceX; nr.top = g.aceY;
-            nr.right = nr.left + S(ACEW); nr.bottom = nr.top + S(aceH());
+            nr.right = nr.left + nw; nr.bottom = nr.top + nh;
         }
-        SetWindowPos(g.hAce, nullptr, nr.left, nr.top, S(ACEW), S(aceH()),
+        SetWindowPos(g.hAce, nullptr, nr.left, nr.top, nw, nh,
                      SWP_NOZORDER | SWP_NOACTIVATE);
     }
     g_aceMaximized = max;
@@ -5458,9 +5763,21 @@ static void aceClick(int h) {
         }
         break;
     case AH_MAX: aceSetMaximized(!g_aceMaximized); break;
+    case AH_V3ZIN:
+        g_aceV3Scale += 0.1f; if (g_aceV3Scale > 1.5f) g_aceV3Scale = 1.5f;
+        recreateV3Fonts(); aceApplyEditFonts(); aceApplyModeSize(); saveSettings();
+        if (g.hAce) InvalidateRect(g.hAce, nullptr, FALSE);
+        break;
+    case AH_V3ZOUT:
+        g_aceV3Scale -= 0.1f; if (g_aceV3Scale < 0.7f) g_aceV3Scale = 0.7f;
+        recreateV3Fonts(); aceApplyEditFonts(); aceApplyModeSize(); saveSettings();
+        if (g.hAce) InvalidateRect(g.hAce, nullptr, FALSE);
+        break;
     case AH_UITOGL:
-        g_aceUiV2 = !g_aceUiV2; saveSettings();
-        aceNote(g_aceUiV2 ? "studio UI: V2 (fancy)" : "studio UI: V1 (classic)");
+        g_aceUiMode = (g_aceUiMode + 1) % 3; saveSettings();
+        aceApplyEditFonts();
+        aceNote(g_aceUiMode == 0 ? "studio UI: V1 (classic)" : (g_aceUiMode == 1 ? "studio UI: V2 (fancy)" : "studio UI: V3 (full interface)"));
+        aceApplyModeSize();
         if (g.hAce) InvalidateRect(g.hAce, nullptr, FALSE);
         break;
     case AH_REMIX: acePickRemixSrc(); break;
@@ -5535,6 +5852,7 @@ static void aceClick(int h) {
         if (h >= AH_LYR0 && h < AH_PRM0) { aceTakeReuse(h - AH_LYR0, 0); break; }
         if (h >= AH_PRM0 && h < AH_SNG0) { aceTakeReuse(h - AH_PRM0, 1); break; }
         if (h >= AH_SNG0 && h < AH_SNG0 + 6) { aceTakeReuse(h - AH_SNG0, 2); break; }
+        if (h >= AH_LTX0 && h < AH_LTX0 + 6) { aceTakeSendToLtx(h - AH_LTX0); break; }
     }
     aceUpdateChrome(g.hAce);
     InvalidateRect(g.hAce, nullptr, FALSE);
@@ -5622,8 +5940,8 @@ static void acePaintAll(HDC dc) {
         if (g_aceHov == AH_UITOGL) fillR(dc, vb, theme::RED_DIM);
         SetBkMode(dc, TRANSPARENT);
         HFONT v2fo = (HFONT)SelectObject(dc, g.fSmall);
-        SetTextColor(dc, g_aceHov == AH_UITOGL ? theme::WHITE : (g_aceUiV2 ? theme::EMBER : theme::TEXT_DIM));
-        DrawTextW(dc, g_aceUiV2 ? L"V1" : L"V2", -1, &vb,
+        SetTextColor(dc, g_aceHov == AH_UITOGL ? theme::WHITE : (g_aceUiMode ? theme::EMBER : theme::TEXT_DIM));
+        DrawTextW(dc, g_aceUiMode == 0 ? L"V1" : (g_aceUiMode == 1 ? L"V2" : L"V3"), -1, &vb,
                   DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_CENTER);
         SelectObject(dc, v2fo);
         RECT mb = R.xMax;
@@ -6139,7 +6457,7 @@ static void acePaintAllV2(HDC dc) {
             if (hov) { GraphicsPath p; v2Round(p, r, (REAL)(r.bottom - r.top) / 2); Pen pen(v2c(LINE), 1); gfx.DrawPath(&pen, &p); }
             TXT(label, r, col, fSm, 1, false);
         };
-        winbtn(R.v2Btn, g_aceUiV2 ? L"V1" : L"V2", AH_UITOGL, g_aceUiV2 ? AMBER : MUTED);
+        winbtn(R.v2Btn, g_aceUiMode == 0 ? L"V1" : (g_aceUiMode == 1 ? L"V2" : L"V3"), AH_UITOGL, g_aceUiMode ? AMBER : MUTED);
         winbtn(R.xMax, g_aceMaximized ? L"RES" : L"MAX", AH_MAX, MUTED);
         winbtn(R.xClose, L"\u2715", AH_XCLOSE, MUTED);
     }
@@ -6398,6 +6716,250 @@ static void acePaintAllV2(HDC dc) {
     }
 }
 
+// V3 (full ltx-strata interface) paint — proper 2-column creation/results layout.
+static void acePaintAllV3(HDC dc) {
+    RECT cr; GetClientRect(g.hAce, &cr);
+    int cw = cr.right, ch = cr.bottom;
+    if (cw <= 0 || ch <= 0) return;
+    AceRectsV3 R; aceRectsV3(R);
+    using namespace Gdiplus;
+    using namespace v2pal;
+    Graphics gfx(dc);
+    gfx.SetSmoothingMode(SmoothingModeAntiAlias);
+    gfx.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
+    HFONT fBig = g.fUi3 ? g.fUi3 : g.fUi, fSm = g.fSmall3 ? g.fSmall3 : g.fSmall, fXs = g.fTiny3 ? g.fTiny3 : g.fTiny;
+
+    auto TXT = [&](const wchar_t* s, const RECT& r, COLORREF col, HFONT fnt, int align, bool ellip) {
+        GdiFlush();
+        SetBkMode(dc, TRANSPARENT);
+        HFONT om = (HFONT)SelectObject(dc, fnt);
+        SetTextColor(dc, col);
+        UINT df = DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER
+                | (align == 1 ? DT_CENTER : (align == 2 ? DT_RIGHT : DT_LEFT))
+                | (ellip ? DT_END_ELLIPSIS : 0);
+        RECT rc = r;
+        DrawTextW(dc, s, -1, &rc, df);
+        SelectObject(dc, om);
+    };
+    auto card = [&](const RECT& r, COLORREF fill, float rad, COLORREF border, float bw) {
+        GraphicsPath p; v2Round(p, r, rad);
+        SolidBrush fb(v2c(fill)); gfx.FillPath(&fb, &p);
+        if (border) { Pen pen(v2c(border), bw); gfx.DrawPath(&pen, &p); }
+    };
+    auto pill = [&](const RECT& r, COLORREF fill, COLORREF border, float bw) {
+        GraphicsPath p; v2Round(p, r, (float)(r.bottom - r.top) / 2);
+        SolidBrush fb(v2c(fill)); gfx.FillPath(&fb, &p);
+        if (border) { Pen pen(v2c(border), bw); gfx.DrawPath(&pen, &p); }
+    };
+    auto grad = [&](const RECT& r, COLORREF c1, COLORREF c2, float rad, bool halo) {
+        GraphicsPath p; v2Round(p, r, rad);
+        if (halo) { Pen hp(v2c(c1, 70), 4); gfx.DrawPath(&hp, &p); }
+        RectF fr((REAL)r.left, (REAL)r.top, (REAL)(r.right - r.left), (REAL)(r.bottom - r.top));
+        LinearGradientBrush lb(fr, v2c(c1), v2c(c2), LinearGradientModeForwardDiagonal);
+        gfx.FillPath(&lb, &p);
+    };
+    auto cardLabel = [&](const RECT& c, const wchar_t* label) {
+        TXT(label, { c.left + S3(12), c.top + S3(6), c.right - S3(12), c.top + S3(20) }, MUTED2, fXs, 0, false);
+    };
+
+    // ===== background + ambient glow =====
+    gfx.Clear(v2c(BG));
+    {
+        struct GL { float cx, cy, rad; COLORREF c; int a; };
+        GL glows[] = {
+            { (float)cw * 0.07f, (float)-S3(30), (float)S3(420), PURPLE, 30 },
+            { (float)cw * 0.96f, (float)S3(10),  (float)S3(380), CYAN,   20 },
+            { (float)cw * 0.60f, (float)ch + S3(60), (float)S3(440), PINK, 16 },
+        };
+        for (auto& gl : glows) {
+            GraphicsPath gp; gp.AddEllipse(gl.cx - gl.rad, gl.cy - gl.rad, gl.rad * 2, gl.rad * 2);
+            PathGradientBrush pgb(&gp);
+            pgb.SetCenterColor(v2c(gl.c, (BYTE)gl.a));
+            Color sur = v2c(BG); INT sc = 1; pgb.SetSurroundColors(&sur, &sc);
+            gfx.FillPath(&pgb, &gp);
+        }
+    }
+
+    // ===== topbar =====
+    {
+        Pen ln(v2c(LINE), 1); gfx.DrawLine(&ln, 0.0f, (REAL)S3(48) - 0.5f, (REAL)cw, (REAL)S3(48) - 0.5f);
+        RECT logo = { S3(14), S3(11), S3(37), S3(37) };
+        grad(logo, INDIGO, PINK, (REAL)S3(5), false);
+        TXT(L"\u266b", logo, WHITE, fSm, 1, false);
+        TXT(L"ACE\u00b7STEP STUDIO", { S3(46), S3(7), S3(320), S3(27) }, TEXT, fBig, 0, false);
+        TXT(L"neural music generation", { S3(46), S3(26), S3(320), S3(42) }, MUTED2, fXs, 0, false);
+        auto winbtn = [&](const RECT& r, const wchar_t* label, int id, COLORREF col) {
+            bool hov = (g_aceHov == id);
+            pill(r, hov ? CARD2 : BG, hov ? LINE : BG, 1);
+            if (hov) { GraphicsPath p; v2Round(p, r, (float)(r.bottom - r.top) / 2); Pen pen(v2c(LINE), 1); gfx.DrawPath(&pen, &p); }
+            TXT(label, r, col, fSm, 1, false);
+        };
+        winbtn(R.xClose, L"\u2715", AH_XCLOSE, MUTED);
+        winbtn(R.xMax, g_aceMaximized ? L"RES" : L"MAX", AH_MAX, MUTED);
+        winbtn(R.v2Btn, g_aceUiMode == 0 ? L"V1" : (g_aceUiMode == 1 ? L"V2" : L"V3"), AH_UITOGL, g_aceUiMode ? AMBER : MUTED);
+        auto engp = [&](const RECT& r, const wchar_t* lbl, int id, bool on) {
+            bool hov = (g_aceHov == id);
+            pill(r, on ? RGB(24, 30, 44) : (hov ? CARD2 : CARD), on ? CYAN : LINE, 1);
+            TXT(lbl, r, on ? TEXT : MUTED2, fXs, 1, false);
+        };
+        engp(R.engPy, L"PY", AH_ENGPY, g_aceEngine == 0);
+        engp(R.engCpp, L"C++", AH_ENGCPP, g_aceEngine == 1);
+        { bool hov = (g_aceHov == AH_SETUP); pill(R.setupBtn, hov ? CARD2 : CARD, hov ? LINE : LINE, 1);
+          TXT(L"SETUP", R.setupBtn, hov ? TEXT : MUTED2, fXs, 1, false); }
+        { bool hov = (g_aceHov == AH_V3ZOUT); pill(R.zOut, hov ? CARD2 : CARD, hov ? LINE : LINE, 1);
+          TXT(L"\u2212", R.zOut, hov ? TEXT : MUTED2, fBig, 1, false); }
+        { wchar_t pct[16]; swprintf(pct, 16, L"%d%%", (int)(g_aceV3Scale * 100 + 0.5f));
+          TXT(pct, R.zLbl, MUTED2, fXs, 1, false); }
+        { bool hov = (g_aceHov == AH_V3ZIN); pill(R.zIn, hov ? CARD2 : CARD, hov ? LINE : LINE, 1);
+          TXT(L"+", R.zIn, hov ? TEXT : MUTED2, fBig, 1, false); }
+    }
+
+    // ===== left column: creation =====
+    card(R.titleCard, CARD, (float)S3(7), LINE, 1);
+    cardLabel(R.titleCard, L"TITLE  (optional \u2014 names the file)");
+    card(R.promptCard, CARD, (float)S3(7), LINE, 1);
+    cardLabel(R.promptCard, L"PROMPT");
+    card(R.lyricCard, CARD, (float)S3(7), LINE, 1);
+    cardLabel(R.lyricCard, L"LYRICS  (empty = auto)");
+
+    card(R.modelCard, CARD, (float)S3(7), LINE, 1);
+    cardLabel(R.modelCard, L"MODEL & OPTIONS");
+    auto tier = [&](const RECT& r, const wchar_t* t, const wchar_t* sub, bool active) {
+        if (active) grad(r, INDIGO, PURPLE, (float)S3(6), true);
+        else card(r, CARD2, (float)S3(6), LINE, 1);
+        TXT(t, { r.left + S3(9), r.top + S3(3), r.right - S3(6), r.top + S3(16) }, active ? WHITE : TEXT, fSm, 0, false);
+        TXT(sub, { r.left + S3(9), r.top + S3(16), r.right - S3(6), r.bottom - S3(2) }, active ? WHITE : MUTED, fXs, 0, true);
+    };
+    tier(R.tierFast, L"FAST", L"2B turbo \u00b7 drafts", g_aceTier == 0);
+    tier(R.tierQual, L"QUALITY", L"4B XL \u00b7 richer", g_aceTier == 1);
+    auto check = [&](const RECT& r, const wchar_t* label, bool on) {
+        pill(r, on ? RGB(20, 40, 52) : CARD2, on ? CYAN : LINE, 1);
+        int dy = (r.top + r.bottom) / 2;
+        SolidBrush db(v2c(on ? CYAN : MUTED2));
+        gfx.FillEllipse(&db, (REAL)(r.left + S3(8)), (REAL)(dy - S3(2.5)), (REAL)S3(5), (REAL)S3(5));
+        TXT(label, { r.left + S3(17), r.top, r.right - S3(4), r.bottom }, on ? TEXT : MUTED, fXs, 0, false);
+    };
+    check(R.think, L"THINKING", g_aceThink);
+    check(R.instr, L"INSTRUMENTAL", g_aceInstr);
+    auto optbtn = [&](const RECT& r, const wchar_t* label, int id, bool active, COLORREF col) {
+        bool hov = (g_aceHov == id);
+        pill(r, hov ? CARD2 : CARD, active ? col : LINE, 1);
+        TXT(label, r, active ? WHITE : (hov ? TEXT : MUTED), fXs, 1, false);
+    };
+    { wchar_t b[64]; swprintf(b, 64, L"DUR %s", ACE_DURS[g_aceDurIdx]); optbtn(R.durBtn, b, AH_DUR, false, INDIGO); }
+    { wchar_t b[64]; swprintf(b, 64, L"OFF %s", ACE_OFFS[g_aceOffIdx]); optbtn(R.offBtn, b, AH_OFF, false, INDIGO); }
+    optbtn(R.remixBtn, g_aceRemixSrc.empty() ? L"REMIX" : L"\u266a REMIX", AH_REMIX, !g_aceRemixSrc.empty(), PINK);
+    if (!g_aceRemixSrc.empty()) optbtn(R.remixClr, L"\u2715", AH_REMIX_CLR, false, RED);
+    {
+        bool genActive = g_aceAlive && g_aceSt.state == "generating";
+        bool hov = (g_aceHov == AH_GEN);
+        if (genActive)      grad(R.genBtn, PURPLE, PINK, (float)S3(9), true);
+        else if (hov)       grad(R.genBtn, INDIGO, PURPLE, (float)S3(9), true);
+        else                grad(R.genBtn, INDIGO, PINK, (float)S3(9), false);
+        TXT(g_aceRemixSrc.empty() ? L"GENERATE" : L"GENERATE \u00b7 REMIX", R.genBtn, WHITE, fBig, 1, false);
+    }
+
+    // ===== right column: results =====
+    // RESULT card (NOW)
+    card(R.resultCard, CARD, (float)S3(7), LINE, 1);
+    cardLabel(R.resultCard, L"NOW");
+    {
+        int nq = 0, nd = 0;
+        for (const auto& r : g_aceJobs) { if (r.state == "done") nd++; else if (r.state == "queued") nq++; }
+        const AceJobRow* act = nullptr;
+        for (const auto& r : g_aceJobs) if (r.state == "generating") { act = &r; break; }
+        if (!act) for (const auto& r : g_aceJobs) if (r.state == "queued") { act = &r; break; }
+        bool busy = g_aceAlive && (g_aceSt.state == "generating" || g_aceSt.state == "loading" || g_aceSt.state == "boot");
+        std::wstring state, title; COLORREF scol = MUTED2; wchar_t glyph = L'\u2014'; int pct = 0;
+        if (act && act->state == "generating") { state = L"GENERATING"; glyph = L'\u25b8'; scol = CYAN; title = u8tow(act->text.c_str()); pct = act->pct; }
+        else if (busy && g_aceSt.state == "generating") { state = L"GENERATING"; glyph = L'\u25b8'; scol = CYAN; pct = g_aceSt.pct; title = g_aceSt.desc.empty() ? L"" : u8tow(g_aceSt.desc.c_str()); }
+        else if (busy) { state = L"LOADING"; glyph = L'\u25cc'; scol = AMBER; title = g_aceSt.desc.empty() ? L"loading models\u2026" : u8tow(g_aceSt.desc.c_str()); }
+        else if (act && act->state == "queued") { state = L"IN QUEUE"; glyph = L'\u2022'; scol = AMBER; title = u8tow(act->text.c_str()); }
+        else if (g_aceAlive && g_aceSt.state == "error") { state = L"ERROR"; glyph = L'\u2715'; scol = RED; title = g_aceSt.desc.empty() ? L"last run failed" : u8tow(g_aceSt.desc.c_str()); }
+        else {
+            const AceJobRow* fr = nullptr;
+            for (const auto& r : g_aceJobs) if (r.state == "failed" || r.state == "error") { fr = &r; break; }
+            if (fr) { state = L"FAILED"; glyph = L'\u2715'; scol = RED; title = u8tow(fr->text.c_str()); }
+            else { state = L"IDLE"; title = L"ready \u2014 queue a song with GENERATE"; }
+        }
+        bool active = (state != L"IDLE");
+        std::wstring l1; l1 += glyph; l1 += L"  "; l1 += state; if (!title.empty()) { l1 += L"   "; l1 += title; }
+        TXT(l1.c_str(), { R.nowBar.left, R.nowBar.top, R.nowBar.right, R.nowBar.top + S3(18) }, scol, fSm, 0, true);
+        // progress track (gradient fill)
+        RECT pb = { R.nowBar.left, R.nowBar.bottom - S3(13), R.nowBar.left + (R.nowBar.right - R.nowBar.left) - S3(52), R.nowBar.bottom - S3(2) };
+        card(pb, BG, (float)S3(3), LINE, 1);
+        int pw = pb.right - pb.left - S3(2);
+        int fw = pct > 0 ? pw * (pct > 100 ? 100 : pct) / 100 : 0;
+        if (fw > 0) { RECT fr2 = { pb.left + S3(1), pb.top + S3(1), pb.left + S3(1) + fw, pb.bottom - S3(1) };
+            GraphicsPath p; v2Round(p, fr2, S3(2));
+            RectF frf((REAL)fr2.left, (REAL)fr2.top, (REAL)(fr2.right - fr2.left), (REAL)(fr2.bottom - fr2.top));
+            LinearGradientBrush lb(frf, v2c(CYAN), v2c(PINK), LinearGradientModeHorizontal);
+            gfx.FillPath(&lb, &p); }
+        { wchar_t b[8]; swprintf(b, 8, L"%d%%", pct);
+          TXT(b, { pb.right + S3(6), pb.top - S3(2), pb.right + S3(46), pb.bottom + S3(2) }, active ? TEXT : MUTED2, fXs, 0, false); }
+        { wchar_t cb[40]; swprintf(cb, 40, L"%d queued \u00b7 %d done", nq, nd);
+          TXT(cb, { pb.right + S3(50), pb.top - S3(2), R.nowBar.right, pb.bottom + S3(2) }, MUTED2, fXs, 2, true); }
+    }
+
+    // QUEUE card (generated takes)
+    card(R.queueCard, CARD, (float)S3(7), LINE, 1);
+    cardLabel(R.queueCard, L"GENERATED");
+    if (g_aceJobs.empty()) {
+        TXT(L"nothing generated yet \u2014 hits will appear here", { R.queueCard.left + S3(14), R.queueCard.top + S3(34), R.queueCard.right - S3(14), R.queueCard.top + S3(56) }, MUTED2, fXs, 0, true);
+    }
+    for (int i = 0; i < 6 && i < (int)g_aceJobs.size(); i++) {
+        const AceJobRow& r = g_aceJobs[i];
+        bool sel = (i == g_aceSel);
+        RECT rr = R.row[i];
+        if (sel) card({ rr.left - S3(4), rr.top - S3(1), R.rowLtx[i].right + S3(4), rr.bottom + S3(1) }, CARD2, (float)S3(5), PURPLE, 1);
+        COLORREF tc = MUTED2;
+        if (r.state == "generating") tc = CYAN; else if (r.state == "queued") tc = AMBER;
+        else if (r.state == "failed" || r.state == "error") tc = RED; else if (r.playable) tc = GREEN;
+        RECT tick = { rr.left - S3(1), rr.top + S3(3), rr.left + S3(1), rr.bottom - S3(3) };
+        { SolidBrush tb(v2c(tc)); GraphicsPath tp; v2Round(tp, tick, S3(1)); gfx.FillPath(&tb, &tp); }
+        std::wstring line; COLORREF col = MUTED;
+        if (r.state == "generating") { wchar_t b[24]; swprintf(b, 24, L"GENERATING %d%%", r.pct); line = std::wstring(L"\u25b8 ") + b + L"  \u00b7  " + u8tow(r.text.c_str()); col = CYAN; }
+        else if (r.state == "queued") { line = L"\u2022 QUEUED  \u00b7  " + u8tow(r.text.c_str()); col = AMBER; }
+        else if (r.state == "failed" || r.state == "error") { line = L"\u2715 FAILED  \u00b7  " + u8tow(r.text.c_str()); col = RED; }
+        else { line = u8tow(r.text.c_str()); col = sel ? TEXT : MUTED; }
+        TXT(line.c_str(), { rr.left + S3(8), rr.top, rr.right, rr.bottom }, col, fXs, 0, true);
+        if (r.playable) {
+            bool isSrc = !g_aceRemixSrc.empty() && r.file == g_aceRemixSrc;
+            auto ab = [&](const RECT& br, const wchar_t* lbl, int id, bool act, COLORREF ac) {
+                bool hov = (g_aceHov == id);
+                pill(br, act ? ac : (hov ? CARD2 : BG), act ? ac : (hov ? LINE : BG), 1);
+                TXT(lbl, br, act ? WHITE : (hov ? TEXT : MUTED2), fXs, 1, false);
+            };
+            ab(R.rowAdd[i],  L"ADD",  AH_ADD0 + i,  false, INDIGO);
+            ab(R.rowPlay[i], L"PLAY", AH_PLAY0 + i, false, INDIGO);
+            ab(R.rowLyr[i],  L"LYR",  AH_LYR0 + i,  false, CYAN);
+            ab(R.rowPrm[i],  L"PRM",  AH_PRM0 + i,  false, CYAN);
+            ab(R.rowSng[i],  L"SNG",  AH_SNG0 + i,  isSrc, PINK);
+            if (g_ltxOk) ab(R.rowLtx[i], L"LTX", AH_LTX0 + i, false, AMBER);
+        }
+    }
+
+    // CONSOLE card (log + engine settings)
+    card(R.consoleCard, CARD, (float)S3(7), LINE, 1);
+    cardLabel(R.consoleCard, L"CONSOLE");
+    {
+        std::wstring log; COLORREF lc = MUTED;
+        if (!g_aceNote.empty() && GetTickCount() < g_aceNoteUntil) { log = g_aceNote; lc = TEXT; }
+        else if (g_aceAlive && !g_aceSt.desc.empty()) { log = u8tow(g_aceSt.desc.c_str()); lc = g_aceAlive ? MUTED : RED; }
+        else if (!g_aceAlive) { log = L"worker offline \u2014 open SETUP to check models"; lc = RED; }
+        else { log = L"engine idle \u2014 output will stream here"; }
+        TXT(log.c_str(), { R.consoleCard.left + S3(14), R.consoleCard.top + S3(24), R.consoleCard.right - S3(14), R.consoleCard.top + S3(46) }, lc, fXs, 0, true);
+    }
+    auto setpill = [&](const RECT& r, const wchar_t* lbl, bool on, int id) {
+        bool hov = (g_aceHov == id);
+        pill(r, on ? RGB(20, 40, 52) : (hov ? CARD2 : CARD), on ? CYAN : LINE, 1);
+        TXT(lbl, r, on ? TEXT : MUTED2, fXs, 1, false);
+    };
+    setpill(R.ramCache, L"RAM CACHE", g_aceRamCache != 0, AH_RAMCACHE);
+    setpill(R.freeIdle, L"FREE IDLE", g_aceFreeIdle != 0, AH_FREEIDLE);
+    setpill(R.orch, L"ORCH", g_aceOrch != 0, AH_ORCH);
+}
+
 static LRESULT CALLBACK AceProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
     case WM_CREATE: {
@@ -6415,9 +6977,7 @@ static LRESULT CALLBACK AceProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         if (g_hAceCap) { ShowWindow(g_hAceCap, SW_SHOW); SetWindowPos(g_hAceCap, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
         if (g_hAceLrc) { ShowWindow(g_hAceLrc, SW_SHOW); SetWindowPos(g_hAceLrc, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
         acePlaceEdits();
-        SendMessageW(g_hAceTitle, WM_SETFONT, (WPARAM)g.fUi, TRUE);
-        SendMessageW(g_hAceCap, WM_SETFONT, (WPARAM)g.fUi, TRUE);
-        SendMessageW(g_hAceLrc, WM_SETFONT, (WPARAM)g.fUi, TRUE);
+        aceApplyEditFonts();
         SetTimer(hwnd, 1, 500, nullptr);
         return 0;
     }
@@ -6472,8 +7032,7 @@ static LRESULT CALLBACK AceProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             GetWindowRect(hwnd, &wr2);
             bool inside = cp2.x >= 0 && cp2.y >= 0 &&
                           cp2.x < wr2.right - wr2.left && cp2.y < wr2.bottom - wr2.top;
-            AceRects R2; aceRects(R2);
-            int h2 = inside ? aceHitAt(cp2, R2) : AH_NONE;
+            int h2 = inside ? aceHitAtMode(cp2) : AH_NONE;
             if (inside) g_aceTipPt = cp2;  // real cursor is authoritative —
                                            // WM_MOUSEMOVE can coalesce/never arrive
             if (h2 != g_aceHov) {
@@ -6492,7 +7051,7 @@ static LRESULT CALLBACK AceProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         return 0;
     case WM_CTLCOLOREDIT: {
         HDC dc = (HDC)wParam;
-        if (g_aceUiV2) {   // V2: dark input wells to match the fancy theme
+        if (g_aceUiMode >= 1) {   // V2/V3: dark input wells to match the fancy theme
             SetTextColor(dc, RGB(238, 241, 247));
             SetBkColor(dc, RGB(13, 16, 23));
             return (LRESULT)brushFor(RGB(13, 16, 23));
@@ -6504,8 +7063,7 @@ static LRESULT CALLBACK AceProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_MOUSEMOVE: {
         POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
         g_aceTipPt = pt;
-        AceRects R; aceRects(R);
-        int h = aceHitAt(pt, R);
+        int h = aceHitAtMode(pt);
         if (h != g_aceHov) {
             g_aceHov = h;
             g_aceTipT = GetTickCount();
@@ -6518,14 +7076,12 @@ static LRESULT CALLBACK AceProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_LBUTTONDOWN: {
         SetFocus(hwnd);
         POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
-        AceRects R; aceRects(R);
-        aceClick(aceHitAt(pt, R));
+        aceClick(aceHitAtMode(pt));
         return 0;
     }
     case WM_LBUTTONDBLCLK: {
         POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
-        AceRects R; aceRects(R);
-        int h = aceHitAt(pt, R);
+        int h = aceHitAtMode(pt);
         if (h >= AH_ROW0 && h < AH_ADD0) aceTakePlay(h - AH_ROW0);
         return 0;
     }
@@ -6534,8 +7090,15 @@ static LRESULT CALLBACK AceProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         RECT wr; GetWindowRect(hwnd, &wr);
         // header buttons live inside the drag strip - they must win
         POINT cl = { sp.x - wr.left, sp.y - wr.top };
-        AceRects R; aceRects(R);
-        if (PtInRect(&R.xClose, cl) || PtInRect(&R.xMax, cl) || PtInRect(&R.v2Btn, cl)) return HTCLIENT;
+        if (g_aceUiMode == 2) {
+            AceRectsV3 R3; aceRectsV3(R3);
+            if (PtInRect(&R3.xClose, cl) || PtInRect(&R3.xMax, cl) || PtInRect(&R3.v2Btn, cl) ||
+                PtInRect(&R3.setupBtn, cl) || PtInRect(&R3.engPy, cl) || PtInRect(&R3.engCpp, cl) ||
+                PtInRect(&R3.zIn, cl) || PtInRect(&R3.zOut, cl) || PtInRect(&R3.zLbl, cl)) return HTCLIENT;
+        } else {
+            AceRects R; aceRects(R);
+            if (PtInRect(&R.xClose, cl) || PtInRect(&R.xMax, cl) || PtInRect(&R.v2Btn, cl)) return HTCLIENT;
+        }
         if (sp.y >= wr.top && sp.y < wr.top + S(16) && sp.x >= wr.left && sp.x < wr.right)
             return HTCAPTION;
         return HTCLIENT;
@@ -6544,7 +7107,7 @@ static LRESULT CALLBACK AceProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         onSatelliteMoved(hwnd);
         return DefWindowProcW(hwnd, msg, wParam, lParam);
     case WM_PRINTCLIENT:
-        if (g_aceUiV2) acePaintAllV2((HDC)wParam); else acePaintAll((HDC)wParam);  // offscreen capture (PrintWindow) — z-order independent
+        if (g_aceUiMode == 2) acePaintAllV3((HDC)wParam); else if (g_aceUiMode == 1) acePaintAllV2((HDC)wParam); else acePaintAll((HDC)wParam);  // offscreen capture (PrintWindow)
         return 0;
     case WM_PAINT: {
         PAINTSTRUCT ps;
@@ -6563,7 +7126,7 @@ static LRESULT CALLBACK AceProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             s_mw = cr2.right; s_mh = cr2.bottom;
             SelectObject(s_mdc, s_mbmp);
         }
-        if (g_aceUiV2) acePaintAllV2(s_mdc); else acePaintAll(s_mdc);
+        if (g_aceUiMode == 2) acePaintAllV3(s_mdc); else if (g_aceUiMode == 1) acePaintAllV2(s_mdc); else acePaintAll(s_mdc);
         BitBlt(dc, 0, 0, cr2.right, cr2.bottom, s_mdc, 0, 0, SRCCOPY);
         EndPaint(hwnd, &ps);
         return 0;
@@ -6582,7 +7145,9 @@ static void toggleStudio() {
             acePlaceEdits();
             aceUpdateChrome(g.hAce);
             acePollStart();   // background state poller — J: I/O never touches the UI thread
-            SetWindowPos(g.hAce, nullptr, g.aceX, g.aceY, S(ACEW), S(aceH()), SWP_NOZORDER | SWP_NOACTIVATE);
+            int bw, bh;
+            if (g_aceUiMode == 2) aceV3Size(bw, bh); else { bw = S(ACEW); bh = S(aceH()); }
+            SetWindowPos(g.hAce, nullptr, g.aceX, g.aceY, bw, bh, SWP_NOZORDER | SWP_NOACTIVATE);
             ShowWindow(g.hAce, SW_SHOW);
             if (g_aceMaximized) aceSetMaximized(true);
             SetTimer(g.hAce, 1, 500, nullptr);
@@ -6656,9 +7221,7 @@ static void cycleUiScale() {
     g_uiScale = (g_uiScale % 3) + 1;   // 1 -> 2 -> 3 -> 1
     recreateScaledFonts();
     // EDIT controls keep the font they were given at creation — re-point them
-    if (g_hAceTitle) SendMessageW(g_hAceTitle, WM_SETFONT, (WPARAM)g.fUi, TRUE);
-    if (g_hAceCap) SendMessageW(g_hAceCap, WM_SETFONT, (WPARAM)g.fUi, TRUE);
-    if (g_hAceLrc) SendMessageW(g_hAceLrc, WM_SETFONT, (WPARAM)g.fUi, TRUE);
+    aceApplyEditFonts();
     resizeSatellites();
     saveSettings();
     if (g.hPlayer) InvalidateRect(g.hPlayer, nullptr, FALSE);
@@ -6709,6 +7272,23 @@ static void recreateScaledFonts() {
     g.fWord = makeFont(-16 * g_uiScale, L"Georgia", FW_BOLD, true);
 }
 
+// V3 studio fonts scale with g_aceV3Scale (decimal), fully independent of g_uiScale.
+static void recreateV3Fonts() {
+    if (g.fUi3) DeleteObject(g.fUi3);
+    if (g.fSmall3) DeleteObject(g.fSmall3);
+    if (g.fTiny3) DeleteObject(g.fTiny3);
+    g.fUi3    = makeFont(-(int)(12.0f * g_aceV3Scale + 0.5f), L"Segoe UI", FW_NORMAL, false);
+    g.fSmall3 = makeFont(-(int)(10.0f * g_aceV3Scale + 0.5f), L"Segoe UI", FW_NORMAL, false);
+    g.fTiny3  = makeFont(-(int)(9.0f * g_aceV3Scale + 0.5f), L"Segoe UI", FW_NORMAL, false);
+}
+// Point the studio EDIT children at the right font for the current UI mode.
+static void aceApplyEditFonts() {
+    HFONT f = (g_aceUiMode == 2 && g.fUi3) ? g.fUi3 : g.fUi;
+    if (g_hAceTitle) SendMessageW(g_hAceTitle, WM_SETFONT, (WPARAM)f, TRUE);
+    if (g_hAceCap)   SendMessageW(g_hAceCap,   WM_SETFONT, (WPARAM)f, TRUE);
+    if (g_hAceLrc)   SendMessageW(g_hAceLrc,   WM_SETFONT, (WPARAM)f, TRUE);
+}
+
 // Shutdown watchdog — see the exit block in wWinMain.
 static DWORD WINAPI exitWatchdog(LPVOID) {
     Sleep(10000);
@@ -6717,10 +7297,12 @@ static DWORD WINAPI exitWatchdog(LPVOID) {
 }
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
+    logLine(L"[boot] wWinMain entered");
     // Single instance: a second launch would double the audio and fight over
     // the ini/playlist. If one is already running, focus it and exit.
     g_instanceMutex = CreateMutexW(nullptr, FALSE, L"Local\\MEQUAVAMP_SingleInstance");
     if (g_instanceMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+        logLine(L"[boot] GUARD FIRED - another instance holds the lock; exiting");
         CloseHandle(g_instanceMutex);
         g_instanceMutex = nullptr;
         HWND existing = FindWindowW(L"MqvPlayer", nullptr);
@@ -6730,6 +7312,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
         }
         return 0;
     }
+    logLine(L"[boot] first instance - proceeding to init");
 
     g.iniPath = appDataDir() + L"\\mequavamp.ini";
     g.plPath = appDataDir() + L"\\playlist.mqp";
@@ -6742,6 +7325,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
 
     loadSettings();
     recreateScaledFonts();  // satellite fonts at the persisted UI scale
+    recreateV3Fonts();      // V3 studio fonts at its own decimal scale
+    CreateThread(nullptr, 0, ltxProbeThread, nullptr, 0, nullptr);  // ltx-strata presence probe
     web::loadConfig();
     artGdiplusStartup();
 
@@ -6867,7 +7452,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     if (g.eqVisible && g.hEq) ShowWindow(g.hEq, SW_SHOW);
     if (g.artVisible && g.hArt) ShowWindow(g.hArt, SW_SHOW);
     if (g.skinsVisible && g.hSkins) ShowWindow(g.hSkins, SW_SHOW);
-    if (g.aceVisible && g.hAce) { ShowWindow(g.hAce, SW_SHOW); SetTimer(g.hAce, 1, 500, nullptr); }
+    if (g.aceVisible && g.hAce) { ShowWindow(g.hAce, SW_SHOW); aceApplyModeSize(); SetTimer(g.hAce, 1, 500, nullptr); }
     UpdateWindow(g.hPlayer);
     dockFollowAll();  // place any docked satellites against the player
 
