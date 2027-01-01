@@ -28,11 +28,11 @@ music-video rendering**.
 ## What it is
 
 The classic three-window layout — skinned main bar, playlist editor, spectrum
-visualizer — plus everything Winamp never had:
+visualizer — plus a built-in AI studio and the extras below:
 
-- **Gapless playback.** The next track is pre-decoded while the current one plays;
+- **Gapless playback, on by default.** The next track is pre-decoded while the current one plays;
   the transition swaps voices with no teardown gap (measured < 150 ms, typically
-  ~30 ms). Winamp had audible gaps. This doesn't.
+  ~30 ms).
 - **AI music generation, built in.** Generate whole tracks from a text prompt with
   **ACE-Step-1.5** — either through the Python/CUDA worker or a **native C++ engine**
   (ONNX Runtime) that runs on CPU with bit-for-bit parity against the reference.
@@ -180,6 +180,19 @@ job folder. Models live wherever you point them (default `J:\AceStep`).
   copy them or the loader kills the app before it draws a pixel.
 - **ICO files are BGR(A).** Getting the channel order wrong paints your blood-dark icon
   blue-purple.
+
+## Honest limitations
+
+MEQUAVAMP is a focused rebuild, not a full Winamp superset — Winamp's plugin era
+shipped years of features this doesn't have (yet):
+
+- **Formats:** MP3 and WAV only — no FLAC / M4A / OGG / module support yet.
+- **No plugin API** — no input/output plugins, no ML playlists, no media library,
+  no internet radio.
+- **AI generation is a big download** — ACE-Step models are multi-GB; the C++
+  ONNX engine set is ~14 GB. Both download in-app.
+- **Known bug:** launching a second instance while one is already running can
+  crash instead of focusing the existing window.
 
 ## License
 
