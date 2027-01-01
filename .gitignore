@@ -15,3 +15,10 @@ test_id3_art.mp3
 
 # vendor runtime (copied from J:\AceStep\ort by build; Makefile/build.bat handle it)
 onnxruntime.dll
+
+# runtime DLLs (MinGW runtime + onnxruntime) — shipped inside the GitHub release ZIP, never committed
+*.dll
+
+# Python bytecode (ace/worker.py compiles these at runtime)
+__pycache__/
+*.pyc
