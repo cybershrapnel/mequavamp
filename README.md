@@ -9,7 +9,7 @@
 [![C++](https://img.shields.io/badge/C%2B%2B-17-00599C?logo=c%2B%2B&logoColor=white)]()
 [![Platform](https://img.shields.io/badge/platform-Windows-0078D6?logo=windows&logoColor=white)]()
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-[![Release](https://img.shields.io/badge/release-v2.2.0-CRIMSON)](../../releases)
+[![Release](https://img.shields.io/badge/release-v2.2.0-CRIMSON)](https://github.com/cybershrapnel/mequavamp/releases)
 [![Audio](https://img.shields.io/badge/audio-XAudio2%20gapless-8A2BE2)]()
 
 </div>
